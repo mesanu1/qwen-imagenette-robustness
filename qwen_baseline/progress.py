@@ -120,7 +120,9 @@ def dashboard(jobs, selected=None):
             why = reason.strip("()")
             # A GPU array can wait for setup, and the report waits for the array.
             if why == "Dependency" and deps and deps[0].startswith("afterok:"):
-                why += " on job " + deps[0].split(":")[1].split("(")[0].split("_")[0]
+                # Slurm uses '?' when any one of the setup jobs can release the array.
+                ids = [d.split(":")[1].split("(")[0].split("_")[0] for d in deps[0].split("?")]
+                why += " on job " + " or ".join(ids)
             elif why == "Dependency" and folder and parent == read_id(folder/"report.txt"):
                 why += " on job " + read_id(folder/"array.txt")
             estimate = start.replace("T", " ") if start not in ("N/A", "Unknown", "None", "") else "unknown"

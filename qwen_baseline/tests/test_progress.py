@@ -33,6 +33,8 @@ class ProgressTest(unittest.TestCase):
             waiting = jobs[0][:7] + ["(Dependency)", "N/A", "afterok:99(unfulfilled)"]
             self.assertIn("Dependency on job 99", progress.dashboard([waiting], "123"))
             self.assertNotIn("Dependency on job 123", progress.dashboard([waiting], "123"))
+            waiting[-1] += "?afterok:100(unfulfilled)"
+            self.assertIn("Dependency on job 99 or 100", progress.dashboard([waiting], "123"))
 
             a, b = run / "shard0", run / "shard1"
             a.mkdir()
