@@ -15,6 +15,10 @@ module load Python/3.12.3-GCCcore-13.3.0
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 export XDG_CACHE_HOME="$PWD/../cache" HF_HOME="$PWD/../hf_cache"
+# The login environment can point Transformers at a different project's cache.
+unset TRANSFORMERS_CACHE PYTORCH_TRANSFORMERS_CACHE PYTORCH_PRETRAINED_BERT_CACHE
+unset HUGGINGFACE_HUB_CACHE
+export HF_HUB_CACHE="$HF_HOME/hub"
 export UV_CACHE_DIR="$XDG_CACHE_HOME/uv" UV_PYTHON_DOWNLOADS=never UV_HTTP_TIMEOUT=180
 export TMPDIR="$PWD/../tmp" HF_HUB_DISABLE_PROGRESS_BARS=1
 mkdir -p "$TMPDIR" "$UV_CACHE_DIR" "$HF_HOME" ../imagenette_eda

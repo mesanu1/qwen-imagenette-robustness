@@ -14,6 +14,10 @@ unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 export XDG_CACHE_HOME="$PWD/../cache" HF_HOME="$PWD/../hf_cache" HF_HUB_OFFLINE=1
 export TMPDIR="$PWD/../tmp" CUDA_CACHE_PATH="$XDG_CACHE_HOME/cuda"
+# The login environment can point Transformers at a different project's cache.
+unset TRANSFORMERS_CACHE PYTORCH_TRANSFORMERS_CACHE PYTORCH_PRETRAINED_BERT_CACHE
+unset HUGGINGFACE_HUB_CACHE
+export HF_HUB_CACHE="$HF_HOME/hub"
 export OMP_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 # Reuse the private environment and verified originals without per-worker extraction.
