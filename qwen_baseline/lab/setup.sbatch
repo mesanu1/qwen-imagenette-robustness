@@ -15,7 +15,7 @@ module load Python/3.12.3-GCCcore-13.3.0
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 export XDG_CACHE_HOME="$PWD/../cache" HF_HOME="$PWD/../hf_cache"
-export UV_CACHE_DIR="$XDG_CACHE_HOME/uv" UV_PYTHON_DOWNLOADS=never
+export UV_CACHE_DIR="$XDG_CACHE_HOME/uv" UV_PYTHON_DOWNLOADS=never UV_HTTP_TIMEOUT=180
 export TMPDIR="$PWD/../tmp" HF_HUB_DISABLE_PROGRESS_BARS=1
 mkdir -p "$TMPDIR" "$UV_CACHE_DIR" "$HF_HOME" ../imagenette_eda
 
@@ -40,4 +40,5 @@ print("Qwen ready", path)
 PY
 wait "$data_pid"
 echo '6cbfac238434d89fe99e651496f0812ebc7a10fa62bd42d6874042bf01de4efd  ../imagenette_eda/data/imagenette2.tgz' | sha256sum -c -
+touch .venv/ready
 echo "Setup complete"

@@ -30,6 +30,9 @@ class ProgressTest(unittest.TestCase):
             self.assertIn("gpu, gpu_h100", text)
             self.assertIn("Dependency on job 123", text)
             self.assertEqual(text.count("Updates  ["), 1)
+            waiting = jobs[0][:7] + ["(Dependency)", "N/A", "afterok:99(unfulfilled)"]
+            self.assertIn("Dependency on job 99", progress.dashboard([waiting], "123"))
+            self.assertNotIn("Dependency on job 123", progress.dashboard([waiting], "123"))
 
             a, b = run / "shard0", run / "shard1"
             a.mkdir()

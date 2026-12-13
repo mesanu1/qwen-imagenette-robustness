@@ -23,10 +23,10 @@ def read_id(path):
 
 def queue():
     # One scheduler query per refresh for the whole account, including non-project jobs.
-    fmt = "%i|%F|%j|%P|%T|%M|%l|%R|%S"
+    fmt = "%i|%F|%j|%P|%T|%M|%l|%R|%S|%E"
     text = subprocess.check_output(["squeue", "-h", "-u", getpass.getuser(), "-o", fmt],
                                    text=True, timeout=15)
-    return [line.split("|", 8) for line in text.splitlines() if line.strip()]
+    return [line.split("|", 9) for line in text.splitlines() if line.strip()]
 
 
 def details(folder, active):
@@ -105,7 +105,7 @@ def dashboard(jobs, selected=None):
         lines.append("No matching active jobs." if selected else "No active Slurm jobs.")
     active = set()
     by_run = []
-    for job, parent, name, part, state, elapsed, limit, reason, start in jobs:
+    for job, parent, name, part, state, elapsed, limit, reason, start, *deps in jobs:
         partitions = part.split(",")
         group = part if len(partitions) == 1 else f"{len(partitions)} queues"
         lines.append(f"{job:<17} {name:<19} {group:<11} {state:<11} {elapsed:>9}  {limit}")
@@ -118,7 +118,10 @@ def dashboard(jobs, selected=None):
             active.add(folder)
         if state == "PENDING":
             why = reason.strip("()")
-            if why == "Dependency" and folder:
+            # A GPU array can wait for setup, and the report waits for the array.
+            if why == "Dependency" and deps and deps[0].startswith("afterok:"):
+                why += " on job " + deps[0].split(":")[1].split("(")[0].split("_")[0]
+            elif why == "Dependency" and folder and parent == read_id(folder/"report.txt"):
                 why += " on job " + read_id(folder/"array.txt")
             estimate = start.replace("T", " ") if start not in ("N/A", "Unknown", "None", "") else "unknown"
             lines.append(f"  Waiting: {why}  |  Estimated start: {estimate}")

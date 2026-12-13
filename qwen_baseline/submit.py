@@ -180,7 +180,7 @@ def main():
         print("Preview only. Add --submit on Bouchet to queue this experiment.")
         return
     if LAB:
-        ready = (ROOT / ".course-venv/ready").is_file() or (ROOT / ".venv/bin/python").is_file()
+        ready = (ROOT / ".course-venv/ready").is_file() or (ROOT / ".venv/ready").is_file()
         data = ROOT.parent / "imagenette_eda/data/imagenette2"
         if plan["dataset"] == "small_check" and (ROOT.parent / "small_check").is_dir():
             data = ROOT.parent / "small_check"
