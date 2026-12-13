@@ -1,0 +1,451 @@
+"""Imagenette attacks. Inputs are PIL images. Distances use RGB values in [0, 1]."""
+import math
+
+
+def untargeted_pgd(model, processor, image, steps, step_size, epsilon, label,
+                   prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None):
+    return _attack(model, processor, image, label, False, prompt, system_prompt,
+                   epsilon, steps, step_size, checkpoints, seed, progress)
+
+
+def targeted_pgd(model, processor, image, steps, step_size, epsilon, target,
+                 prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None):
+    return _attack(model, processor, image, target, True, prompt, system_prompt,
+                   epsilon, steps, step_size, checkpoints, seed, progress)
+
+
+def untargeted_apgd(model, processor, image, steps, epsilon, label, prompt=None, *,
+                    system_prompt=None, checkpoints=None, seed=None, progress=None):
+    """Single-run L-infinity Auto-PGD maximizing the true class's summed NLL."""
+    return _attack(model, processor, image, label, False, prompt, system_prompt,
+                   epsilon, steps, checkpoints=checkpoints, seed=seed, progress=progress,
+                   adaptive=True)
+
+
+def targeted_apgd(model, processor, image, steps, epsilon, target, prompt=None, *,
+                  system_prompt=None, checkpoints=None, seed=None, progress=None):
+    """Single-run L-infinity Auto-PGD minimizing the chosen class's summed NLL."""
+    return _attack(model, processor, image, target, True, prompt, system_prompt,
+                   epsilon, steps, checkpoints=checkpoints, seed=seed, progress=progress,
+                   adaptive=True)
+
+
+def untargeted_fgsm(model, processor, image, epsilon, label, prompt=None, *, system_prompt=None):
+    return _attack(model, processor, image, label, False, prompt, system_prompt, epsilon)
+
+
+def targeted_fgsm(model, processor, image, epsilon, target, prompt=None, *, system_prompt=None):
+    return _attack(model, processor, image, target, True, prompt, system_prompt, epsilon)
+
+
+def untargeted_cw_l2(model, processor, image, steps, label, prompt=None, *, classes=None,
+                     system_prompt=None, kappa=0., lr=0.01, initial_c=0.001,
+                     binary_search_steps=5, checkpoints=None, progress=None):
+    """Option A. Find a low-L2 image where another class beats the true class."""
+    objective = _cw_objective(model, processor, classes, label, False, kappa, prompt, system_prompt)
+    return _cw_l2(pixels(image, model.device), objective, steps, lr, initial_c,
+                  binary_search_steps, checkpoints, progress)
+
+
+def targeted_cw_l2(model, processor, image, steps, target, prompt=None, *, classes=None,
+                   system_prompt=None, kappa=0., lr=0.01, initial_c=0.001,
+                   binary_search_steps=5, checkpoints=None, progress=None):
+    """Option A. Find a low-L2 image where the target beats every other class."""
+    objective = _cw_objective(model, processor, classes, target, True, kappa, prompt, system_prompt)
+    return _cw_l2(pixels(image, model.device), objective, steps, lr, initial_c,
+                  binary_search_steps, checkpoints, progress)
+
+
+def untargeted_pgd_cw(model, processor, image, steps, step_size, epsilon, label, prompt=None, *,
+                      classes=None, system_prompt=None, kappa=0., checkpoints=None, seed=None, progress=None):
+    """Option B. L-infinity PGD with the untargeted C&W margin."""
+    objective = _cw_objective(model, processor, classes, label, False, kappa, prompt, system_prompt)
+    return _pgd_cw(pixels(image, model.device), objective, steps, step_size, epsilon,
+                   checkpoints, seed, progress)
+
+
+def targeted_pgd_cw(model, processor, image, steps, step_size, epsilon, target, prompt=None, *,
+                    classes=None, system_prompt=None, kappa=0., checkpoints=None, seed=None, progress=None):
+    """Option B. L-infinity PGD with the targeted C&W margin."""
+    objective = _cw_objective(model, processor, classes, target, True, kappa, prompt, system_prompt)
+    return _pgd_cw(pixels(image, model.device), objective, steps, step_size, epsilon,
+                   checkpoints, seed, progress)
+
+
+def untargeted_apgd_cw(model, processor, image, steps, epsilon, label, prompt=None, *,
+                       classes=None, system_prompt=None, kappa=0., checkpoints=None, seed=None, progress=None):
+    """Use the same untargeted margin with Auto-PGD's adaptive steps."""
+    objective = _cw_objective(model, processor, classes, label, False, kappa, prompt, system_prompt)
+    return _pgd_cw(pixels(image, model.device), objective, steps, None, epsilon,
+                   checkpoints, seed, progress, adaptive=True)
+
+
+def targeted_apgd_cw(model, processor, image, steps, epsilon, target, prompt=None, *,
+                     classes=None, system_prompt=None, kappa=0., checkpoints=None, seed=None, progress=None):
+    """Use the same targeted margin with Auto-PGD's adaptive steps."""
+    objective = _cw_objective(model, processor, classes, target, True, kappa, prompt, system_prompt)
+    return _pgd_cw(pixels(image, model.device), objective, steps, None, epsilon,
+                   checkpoints, seed, progress, adaptive=True)
+
+
+def _patch_tokens(visual, processor, x):
+    # Use Qwen's image preprocessing without tokenizing any text.
+    batch = processor.image_processor(images=[x], do_rescale=False,
+                                      input_data_format="channels_first", return_tensors="pt").to(x.device)
+    # Qwen returns merged tokens. Read the final ViT patches just before the merger.
+    patches = []
+    hook = visual.merger.register_forward_pre_hook(lambda module, args: patches.append(args[0]))
+    try:
+        visual(batch["pixel_values"].to(visual.dtype), grid_thw=batch["image_grid_thw"])
+    finally:
+        hook.remove()
+    return patches[0].float()
+
+
+def untargeted_veattack(model, processor, image, steps, step_size, epsilon, *,
+                        checkpoints=None, seed=0, progress=None):
+    """VEAttack (Mei et al., eq. 7). Maximize mean patch cosine distance with PGD."""
+    import torch
+    import torch.nn.functional as F
+
+    # Starting exactly at the clean image gives zero gradient for cosine distance.
+    if seed is None:
+        raise ValueError("VEAttack needs a seed for its random start")
+    model.eval().requires_grad_(False)
+    original = pixels(image, model.device)
+    visual = model.model.visual
+    with torch.no_grad():
+        clean = _patch_tokens(visual, processor, original)
+
+    def loss_fn(x):
+        patches = _patch_tokens(visual, processor, x)
+        return (1 - F.cosine_similarity(patches, clean, dim=-1)).mean()
+
+    return _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, progress)
+
+
+def context(processor, prompt=None, system_prompt=None):
+    # By default there is just an image and Qwen's normal chat markers.
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    content = [{"type": "image"}]
+    if prompt:
+        content.append({"type": "text", "text": prompt})
+    messages.append({"role": "user", "content": content})
+    return processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+
+def pixels(image, device):
+    from PIL import ImageOps
+    from torchvision.transforms.functional import pil_to_tensor
+
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    return pil_to_tensor(image).to(device).float() / 255
+
+
+def answer_loss(model, inputs, answer):
+    import torch
+
+    # Teacher forcing. Mask the context so only the class name contributes to the loss.
+    length = inputs["input_ids"].shape[1]
+    ids = torch.cat([inputs["input_ids"], answer], dim=1)
+    labels = ids.clone()
+    labels[:, :length] = -100
+    batch = dict(inputs, input_ids=ids, attention_mask=torch.ones_like(ids))
+    return model(**batch, labels=labels, use_cache=False).loss * answer.numel()
+
+
+def cw_loss(scores, index, targeted=False, kappa=0.):
+    """Minimize this loss. Use the true class index for untargeted or the target index for targeted."""
+    import torch
+
+    if scores.ndim != 1 or len(scores) < 2 or not 0 <= index < len(scores):
+        raise ValueError("Provide a score vector and a valid class index")
+    if not math.isfinite(kappa) or kappa < 0:
+        raise ValueError("kappa must be finite and nonnegative")
+    # Exclude the selected class even when all log-probabilities are negative.
+    other = torch.cat([scores[:index], scores[index + 1:]]).max()
+    gap = other - scores[index] if targeted else scores[index] - other
+    return gap.clamp_min(-kappa)
+
+
+def _cw_objective(model, processor, classes, name, targeted, kappa, prompt, system_prompt):
+    import torch
+
+    if classes is None:
+        import json
+        from pathlib import Path
+        path = Path(__file__).parent / "manifests" / "qwen.json"
+        classes = json.loads(path.read_text())["classes"]
+    if (isinstance(classes, str) or len(set(classes)) != len(classes) or len(classes) < 2
+            or name not in classes or any(not c.strip() for c in classes)):
+        raise ValueError("Provide distinct class names including the selected label or target")
+    if not math.isfinite(kappa) or kappa < 0:
+        raise ValueError("kappa must be finite and nonnegative")
+    model.eval().requires_grad_(False)
+    text = context(processor, prompt, system_prompt)
+    tokens = [processor.tokenizer(c, add_special_tokens=False, return_tensors="pt").input_ids.to(model.device)
+              for c in classes]
+    if any(not t.numel() for t in tokens):
+        raise ValueError("Class name tokenized to an empty sequence")
+    i = classes.index(name)
+    rivals = [j for j in range(len(classes)) if j != i]
+
+    def objective(x):
+        inputs = processor(text=[text], images=[x], do_rescale=False,
+                           input_data_format="channels_first", return_tensors="pt").to(model.device)
+
+        def score(j):
+            # Qwen substitutes the full class name's log-probability for a classifier logit.
+            return -answer_loss(model, inputs, tokens[j]).float()
+
+        # Only the strongest rival contributes to the gradient of max.
+        with torch.no_grad():
+            others = torch.stack([score(j) for j in rivals])
+            if not torch.isfinite(others).all():
+                raise RuntimeError("Non-finite C&W class score")
+            pos = others.argmax().item()
+            j = rivals[pos]
+        chosen = score(i)
+        other = score(j) if torch.is_grad_enabled() else others[pos]
+        loss = cw_loss(torch.stack([chosen, other]), 0, targeted, kappa)
+        difference = (chosen - other).item()
+        if not math.isfinite(difference):
+            raise RuntimeError("Non-finite C&W margin")
+        # Positive means the requested class comparison succeeded. A tie is not a win.
+        margin = difference if targeted else -difference
+        winner = name if difference > 0 else classes[j]
+        if difference == 0:
+            winner = None
+        return loss, dict(surrogate_prediction=winner, rival=classes[j], margin=margin,
+                          surrogate_success=margin > 0 and margin >= kappa)
+
+    return objective
+
+
+def _pgd_cw(original, objective, steps, step_size, epsilon, checkpoints, seed, progress, adaptive=False):
+    # Both C&W variants minimize the loss. The sign is already handled by cw_loss.
+    return _optimize(original, objective, epsilon, steps, step_size, checkpoints, seed, progress,
+                     minimize=True, adaptive=adaptive, cw=True)
+
+
+def _cw_l2(original, objective, steps, lr, initial_c, rounds, checkpoints, progress):
+    """C&W L2, Carlini and Wagner (2017), section VI-A. Steps are per search round."""
+    import torch
+
+    if any(not isinstance(n, int) or n < 1 for n in (steps, rounds)):
+        raise ValueError("steps and binary_search_steps must be positive integers")
+    if any(not math.isfinite(v) or v <= 0 for v in (lr, initial_c)):
+        raise ValueError("lr and initial_c must be positive and finite")
+    total = steps * rounds
+    _checkpoints(checkpoints, total)
+    snapshots, trace = {}, []
+    with torch.no_grad():
+        initial, clean = objective(original)
+    success = clean["surrogate_success"]
+    best, best_step = original, 0
+    best_d2 = 0. if success else math.inf
+    if checkpoints is not None:
+        trace.append(dict(step=0, loss=initial.item(), l2=0., best_step=0,
+                          best_l2=0. if success else None, **clean))
+    if success:
+        # The surrogate can already disagree with Qwen's held-out classification.
+        if progress:
+            progress(total)
+        return original if checkpoints is None else ({t: original for t in checkpoints}, trace)
+
+    # Keep atanh finite at black and white. tanh keeps all iterates in [0, 1].
+    start = torch.atanh((2 * original - 1) * 0.999999)
+    low, high, c = 0., math.inf, initial_c
+    if progress:
+        progress(0)
+    for trial in range(rounds):
+        w = start.clone().requires_grad_(True)
+        optimizer = torch.optim.Adam([w], lr=lr)
+        found = False
+        for k in range(steps + 1):
+            step = trial * steps + k
+            # Score the last Adam update as well, without building another graph.
+            with torch.set_grad_enabled(k < steps):
+                x = (w.tanh() + 1) / 2
+                distance = (x - original).square().sum()
+                loss, info = objective(x)
+                cost = distance + c * loss
+            if not torch.isfinite(cost):
+                raise RuntimeError(f"Non-finite C&W objective at step {step}")
+            if k:
+                d2 = distance.item()
+                if info["surrogate_success"]:
+                    found = True
+                    if d2 < best_d2:
+                        best, best_d2, best_step = x.detach(), d2, step
+                if checkpoints is not None:
+                    trace.append(dict(step=step, trial=trial + 1, c=c, loss=loss.item(),
+                                      l2=math.sqrt(d2), best_step=best_step,
+                                      best_l2=math.sqrt(best_d2) if best_step else None, **info))
+                    if step in checkpoints:
+                        snapshots[step] = best
+                if progress and (step % 10 == 0 or step == total):
+                    progress(step)
+            if k < steps:
+                optimizer.zero_grad(set_to_none=True)
+                cost.backward()
+                if not torch.isfinite(w.grad).all():
+                    raise RuntimeError(f"Non-finite C&W gradient at step {step}")
+                optimizer.step()
+
+        # Increase c until we find a success, then bisect the bracket.
+        if found:
+            high = c
+        else:
+            low = c
+        c = (low + high) / 2 if math.isfinite(high) else 10 * c
+
+    # If no candidate succeeded, return the original and leave best_l2 unset in the trace.
+    return best if checkpoints is None else (snapshots, trace)
+
+
+def _checkpoints(checkpoints, steps):
+    if checkpoints is not None and (not checkpoints or any(
+            not isinstance(t, int) or not 1 <= t <= steps for t in checkpoints)):
+        raise ValueError("Checkpoints must fall within the requested steps")
+
+
+def _attack(model, processor, image, name, targeted, prompt, system_prompt,
+            epsilon, steps=None, step_size=None, checkpoints=None, seed=None, progress=None,
+            adaptive=False):
+    if not 0 <= epsilon <= 1 or not name.strip():
+        raise ValueError("Provide a class name and an epsilon in [0, 1]")
+    model.eval().requires_grad_(False)
+    original = pixels(image, model.device)
+    text = context(processor, prompt, system_prompt)
+    answer = processor.tokenizer(name, add_special_tokens=False, return_tensors="pt").input_ids.to(model.device)
+    if not answer.numel():
+        raise ValueError("Class name tokenized to an empty sequence")
+
+    def loss_fn(x):
+        inputs = processor(text=[text], images=[x], do_rescale=False,
+                           input_data_format="channels_first", return_tensors="pt").to(model.device)
+        return answer_loss(model, inputs, answer)
+
+    fgsm = not adaptive and steps is None and step_size is None
+    return _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, progress,
+                     minimize=targeted, adaptive=adaptive, fgsm=fgsm)
+
+
+def _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, progress, *,
+              minimize=False, adaptive=False, fgsm=False, cw=False):
+    """Use the same pixel updates and budget for language and vision losses."""
+    import torch
+
+    if not 0 <= epsilon <= 1:
+        raise ValueError("Use epsilon in [0, 1]")
+    if fgsm:
+        steps, step_size = 1, epsilon
+    elif not isinstance(steps, int) or steps < 1:
+        raise ValueError("Use a positive integer number of steps")
+    elif not adaptive and (step_size is None or not 0 < step_size <= 1):
+        raise ValueError("PGD requires step_size in (0, 1]")
+    _checkpoints(checkpoints, steps)
+
+    x = original
+    if seed is not None:
+        rng = torch.Generator(device=original.device).manual_seed(seed)
+        if adaptive:
+            # The optional APGD random start reaches the L-infinity boundary before clipping.
+            noise = torch.empty_like(original).uniform_(-1, 1, generator=rng)
+            noise = epsilon * noise / noise.abs().max().clamp_min(1e-12)
+        else:
+            noise = torch.empty_like(original).uniform_(-epsilon, epsilon, generator=rng)
+        x = (original + noise).clamp(0, 1)
+
+    if adaptive:
+        # Croce & Hein (2020), sec. 3.1. These checks are independent of saved images.
+        step_size = 2 * epsilon
+        window = max(1, int(0.22 * steps))
+        shrink = max(1, int(0.03 * steps))
+        minimum = max(1, int(0.06 * steps))
+        next_check = window
+        improvements = 0
+        last_best = previous_score = -math.inf
+        reduced = True
+        previous = x
+        lower = (original - epsilon).clamp_min(0)
+        upper = (original + epsilon).clamp_max(1)
+
+    direction = -1 if minimize else 1
+    best_score = -math.inf
+    snapshots, trace = {}, []
+    for step in range(steps + 1):
+        # Differentiate only this step. The float pixels are already scaled to [0, 1].
+        x = x.detach().requires_grad_(True)
+        with torch.set_grad_enabled(step < steps):
+            if cw:
+                loss, info = loss_fn(x)
+            else:
+                loss, info = loss_fn(x), {}
+        value = loss.item()
+        if not math.isfinite(value):
+            raise RuntimeError(f"Non-finite loss at step {step}")
+        if progress is not None and (step % 10 == 0 or step == steps):
+            progress(step)
+        score = direction * value
+        if score > best_score or info.get("surrogate_success"):
+            best_score, best_step, best = score, step, x.detach()
+        if checkpoints is not None:
+            trace.append(dict(step=step, loss=value, best_step=best_step, best_loss=direction * best_score, **info))
+            if adaptive:
+                # Step size used to reach this point. Step zero is the starting image.
+                trace[-1]["step_size"] = step_size if step else 0.0
+            if step in checkpoints:
+                snapshots[step] = best
+        if info.get("surrogate_success"):
+            # The clipped margin is flat here. Keep this candidate for later checkpoints.
+            if checkpoints is not None:
+                for t in checkpoints:
+                    snapshots.setdefault(t, best)
+            if progress and step != steps:
+                progress(steps)
+            break
+        if step == steps:
+            break
+
+        grad = torch.autograd.grad(loss, x)[0]
+        if not torch.isfinite(grad).all() or (not adaptive and grad.abs().max() == 0 and value > 1e-6):
+            raise RuntimeError(f"Invalid image gradient at step {step}")
+        with torch.no_grad():
+            if adaptive:
+                if step == best_step:
+                    best_grad = grad
+                if step and score > previous_score:
+                    improvements += 1
+                previous_score = score
+                if step == next_check:
+                    # Halve on oscillation or a stalled best score after an unchanged window.
+                    stalled = not reduced and best_score <= last_best
+                    reduced = improvements <= 0.75 * window or stalled
+                    if reduced:
+                        step_size *= 0.5
+                        x, grad = best, best_grad
+                    last_best = best_score
+                    improvements = 0
+                    window = max(minimum, window - shrink)
+                    next_check += window
+
+                # Project both the proposed step and the momentum update.
+                proposal = (x + direction * step_size * grad.sign()).clamp(lower, upper)
+                if step:
+                    proposal = (x + 0.75 * (proposal - x) + 0.25 * (x - previous)).clamp(lower, upper)
+                previous, x = x.detach(), proposal
+                continue
+
+            x = x + direction * step_size * grad.sign()
+            if fgsm:
+                # FGSM always returns the single full-budget update.
+                return x.clamp(0, 1)
+            delta = (x - original).clamp(-epsilon, epsilon)
+            x = (original + delta).clamp(0, 1)
+
+    # Both PGD variants choose by optimization loss, including the starting point.
+    return best if checkpoints is None else (snapshots, trace)

@@ -1,0 +1,36 @@
+# Keep all files private by default. Opt in only source, tests and configuration.
+*
+!/.gitignore
+!/sync-code.sh
+!/imagenette_eda/
+!/imagenette_eda/*.py
+!/imagenette_eda/build_env.sh
+!/imagenette_eda/run_eda.sbatch
+!/imagenette_eda/pyproject.toml
+!/qwen_baseline/
+!/qwen_baseline/attacks.py
+!/qwen_baseline/runner.py
+!/qwen_baseline/progress.py
+!/qwen_baseline/summary.py
+!/qwen_baseline/convergence.py
+!/qwen_baseline/submit.py
+!/qwen_baseline/*.sbatch
+!/qwen_baseline/requirements.txt
+!/qwen_baseline/requirements-lock.txt
+!/qwen_baseline/experiments/
+!/qwen_baseline/experiments/*.py
+!/qwen_baseline/manifests/
+!/qwen_baseline/manifests/qwen.json
+!/qwen_baseline/lab/
+!/qwen_baseline/lab/*.py
+!/qwen_baseline/lab/*.sbatch
+!/qwen_baseline/tests/
+!/qwen_baseline/tests/*.py
+!/qwen_baseline/tests/image_only.txt
+# These five original implementations are imported by the regression tests.
+!/qwen_baseline/legacy/
+!/qwen_baseline/legacy/fgsm.py
+!/qwen_baseline/legacy/pgd.py
+!/qwen_baseline/legacy/pgd_image_only.py
+!/qwen_baseline/legacy/targeted.py
+!/qwen_baseline/legacy/targeted_image_only.py
