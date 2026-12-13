@@ -14,7 +14,12 @@
 !/qwen_baseline/summary.py
 !/qwen_baseline/convergence.py
 !/qwen_baseline/submit.py
-!/qwen_baseline/*.sbatch
+!/qwen_baseline/cluster.sbatch
+!/qwen_baseline/report.sbatch
+!/qwen_baseline/setup.sbatch
+!/qwen_baseline/extract_example.sbatch
+!/qwen_baseline/download_8b.sbatch
+!/qwen_baseline/download_32b.sbatch
 !/qwen_baseline/requirements.txt
 !/qwen_baseline/requirements-lock.txt
 !/qwen_baseline/experiments/
@@ -34,3 +39,4 @@
 !/qwen_baseline/legacy/pgd_image_only.py
 !/qwen_baseline/legacy/targeted.py
 !/qwen_baseline/legacy/targeted_image_only.py
+._*
