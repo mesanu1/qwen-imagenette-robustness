@@ -32,19 +32,19 @@ def targeted_pgd_margin(model, processor, image, steps, step_size, epsilon, targ
 
 
 def targeted_cropa(model, processor, image, steps, step_size, epsilon, target, *, prompts,
-                   prompt_step_size=0.001, prompt_interval=5, seed=0, system_prompt=None,
-                   checkpoints=None, progress=None):
-    """Make the target answer more likely across the supplied questions."""
+                   system_prompts=None, prompt_step_size=0.001, prompt_interval=5, seed=0,
+                   system_prompt=None, checkpoints=None, progress=None):
+    """Make the target more likely across sampled questions and system instructions."""
     return _cropa(model, processor, image, steps, step_size, epsilon, target, True, prompts,
-                  prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress)
+                  system_prompts, prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress)
 
 
 def untargeted_cropa(model, processor, image, steps, step_size, epsilon, label=None, *, prompts,
-                     prompt_step_size=0.001, prompt_interval=5, seed=0, system_prompt=None,
-                     checkpoints=None, progress=None):
-    """Suppress each question's clean answer, or a fixed true class if supplied."""
+                     system_prompts=None, prompt_step_size=0.001, prompt_interval=5, seed=0,
+                     system_prompt=None, checkpoints=None, progress=None):
+    """Suppress each prompt pair's clean answer, or a fixed true class if supplied."""
     return _cropa(model, processor, image, steps, step_size, epsilon, label, False, prompts,
-                  prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress)
+                  system_prompts, prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress)
 
 
 def untargeted_apgd(model, processor, image, steps, epsilon, label, prompt=None, *,
@@ -189,20 +189,29 @@ def answer_loss(model, inputs, answer):
     return model(**batch, labels=labels, use_cache=False).loss * answer.numel()
 
 
-def _check_cropa(prompts, prompt_step_size, prompt_interval):
-    if not isinstance(prompts, (list, tuple)) or not prompts or any(
-            not isinstance(q, str) or not q.strip() for q in prompts):
-        raise ValueError("Provide a list of nonempty questions")
+def _check_cropa(prompts, prompt_step_size, prompt_interval, system_prompts=None, system_prompt=None):
+    # Older experiments pass a single fixed system prompt.
+    if system_prompt is not None:
+        if system_prompts is not None:
+            raise ValueError("Choose either system_prompt or system_prompts")
+        system_prompts = [system_prompt]
+    for key, items in [("prompts", prompts), ("system_prompts", system_prompts)]:
+        if key == "system_prompts" and items is None:
+            continue
+        if not isinstance(items, (list, tuple)) or not items or any(
+                not isinstance(q, str) or not q.strip() for q in items):
+            raise ValueError(f"{key} must be a nonempty list of strings")
     if not isinstance(prompt_interval, int) or prompt_interval < 1 or not 0 <= prompt_step_size < math.inf:
         raise ValueError("Use a positive prompt interval and a nonnegative prompt step size")
+    return system_prompts
 
 
 def _cropa(model, processor, image, steps, step_size, epsilon, name, targeted, prompts,
-           prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress):
-    """Luo et al., Algorithm 1. One image, one temporary embedding offset per question."""
+           system_prompts, prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress):
+    """Share one image across all pairs and one embedding offset per user question."""
     import torch
 
-    _check_cropa(prompts, prompt_step_size, prompt_interval)
+    systems = _check_cropa(prompts, prompt_step_size, prompt_interval, system_prompts, system_prompt)
     if not isinstance(steps, int) or steps < 1 or not 0 <= epsilon <= 1 or not 0 < step_size <= 1:
         raise ValueError("Invalid CroPA steps, budget or step size")
     if (targeted or name is not None) and not (name and name.strip()):
@@ -213,20 +222,26 @@ def _cropa(model, processor, image, steps, step_size, epsilon, name, targeted, p
     original = pixels(image, model.device)
     embedding = model.get_input_embeddings()
     rng = random.Random(seed)
+    # Keep the same question order when comparing runs with and without system prompts.
+    system_rng = random.Random(None if seed is None else f"system:{seed}")
 
     def inputs(x, text):
         return processor(text=[text], images=[x], do_rescale=False,
                          input_data_format="channels_first", return_tensors="pt").to(x.device)
 
-    questions = []
-    for prompt in prompts:
-        text = context(processor, prompt, system_prompt)
+    offsets = {}
+    pairs = {}
+
+    def prepare(i, j):
+        text = context(processor, prompts[i], systems[j] if systems else None)
         clean = inputs(original, text)
         ids = clean["input_ids"][0].tolist()
         # Qwen places just the user question between these two markers.
         start = ids.index(model.config.vision_end_token_id) + 1
         end = ids.index(processor.tokenizer.convert_tokens_to_ids("<|im_end|>"), start)
-        offset = torch.zeros(end - start, embedding.embedding_dim, device=model.device)
+        # Changing the system text moves the question, but keeps its learned offset.
+        if i not in offsets:
+            offsets[i] = torch.zeros(end - start, embedding.embedding_dim, device=model.device)
 
         if name is None:
             # Keep the exact clean answer tokens, excluding the end-of-turn marker.
@@ -241,7 +256,7 @@ def _cropa(model, processor, image, steps, step_size, epsilon, name, targeted, p
             answer = processor.tokenizer(name, add_special_tokens=False, return_tensors="pt").input_ids
         if start == end or not answer.numel():
             raise ValueError("Empty CroPA question or reference answer")
-        questions.append((text, slice(start, end), offset, answer.to(model.device), reference))
+        return text, slice(start, end), answer.to(model.device), reference
 
     # Targeted minimizes answer loss. Untargeted maximizes it. The prompt always opposes the image.
     direction = -1 if targeted else 1
@@ -249,8 +264,13 @@ def _cropa(model, processor, image, steps, step_size, epsilon, name, targeted, p
     x = original
     snapshots, trace = {}, []
     for step in range(1, steps + 1):
-        i = rng.randrange(len(questions))
-        text, span, offset, answer, reference = questions[i]
+        i = rng.randrange(len(prompts))
+        j = system_rng.randrange(len(systems)) if systems else None
+        # A different system instruction can change the clean answer to the same question.
+        if (i, j) not in pairs:
+            pairs[i, j] = prepare(i, j)
+        text, span, answer, reference = pairs[i, j]
+        offset = offsets[i]
         update_prompt = step % prompt_interval == 0 and prompt_step_size > 0
         x = x.detach().requires_grad_(True)
         offset.requires_grad_(update_prompt)
@@ -272,7 +292,7 @@ def _cropa(model, processor, image, steps, step_size, epsilon, name, targeted, p
 
         # Losses across different questions aren't comparable. Save the current iterate.
         if checkpoints is not None:
-            trace.append(dict(step=step, prompt_index=i, reference=reference,
+            trace.append(dict(step=step, prompt_index=i, system_prompt_index=j, reference=reference,
                               loss_before_update=loss.item(), prompt_updated=update_prompt))
             if step in checkpoints:
                 snapshots[step] = x

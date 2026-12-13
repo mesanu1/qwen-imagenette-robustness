@@ -116,7 +116,8 @@ def run_shard(model, processor, plan, folder, data, shard):
         params = case["params"]
         # An empty context file records that even the chat template was unused.
         prompts = [] if case.get("vision_only") else params.get("prompts", [params.get("prompt")])
-        context = "\n\n".join(attacks.context(processor, q, params.get("system_prompt")) for q in prompts)
+        systems = params.get("system_prompts") or [params.get("system_prompt")]
+        context = "\n\n".join(attacks.context(processor, q, s) for q in prompts for s in systems)
         (folder / f"attack_context_{i}.txt").write_text(context)
     indices = range(shard, len(plan["images"]), plan["shards"])
     last_update = -float("inf")

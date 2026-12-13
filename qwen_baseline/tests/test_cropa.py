@@ -31,13 +31,16 @@ class Processor:
     tokenizer = Tokenizer()
 
     def apply_chat_template(self, messages, **kwargs):
-        return messages[-1]["content"][-1]["text"]
+        system = messages[0]["content"] if messages[0]["role"] == "system" else ""
+        return system + "|" + messages[-1]["content"][-1]["text"]
 
     def __call__(self, text, images, do_rescale, **kwargs):
         x = attacks.pixels(images[0], "cpu") if do_rescale else images[0]
-        question = self.tokenizer(text[0]).input_ids[0].tolist()
+        system, question = text[0].split("|", 1)
+        system = self.tokenizer(system).input_ids[0].tolist()
+        question = self.tokenizer(question).input_ids[0].tolist()
         # System, role, image, question, end of turn, assistant.
-        ids = [5, 7, 8, 56, 58, 58, 58, 58, 57] + question + [7, 9]
+        ids = [5] + system + [7, 8, 56, 58, 58, 58, 58, 57] + question + [7, 9]
         return Batch(input_ids=torch.tensor([ids]), pixel_values=x)
 
     def decode(self, tokens, **kwargs):
@@ -60,7 +63,10 @@ class Model(Toy):
 
     def generate(self, input_ids, pixel_values, **kwargs):
         self.generated.append(pixel_values.clone())
-        reply = 10 if input_ids[0, 9] == 15 else 11
+        start = input_ids[0].tolist().index(57) + 1
+        reply = 10 if input_ids[0, start] == 15 else 11
+        if start == 11:  # A two-word system instruction reverses the clean answer.
+            reply = 21 - reply
         return torch.cat([input_ids, torch.tensor([[reply, 7]])], dim=1)
 
     def forward(self, input_ids, labels, pixel_values, **kwargs):
@@ -110,6 +116,7 @@ class CroPATests(unittest.TestCase):
                       prompts=self.questions, checkpoints=[6], prompt_interval=1)
         images, trace = attacks.untargeted_cropa(model, self.proc, self.img, **params)
         self.assertEqual(len(model.generated), 2)
+        self.assertTrue(all(t["system_prompt_index"] is None for t in trace))
         self.assertTrue(all(torch.equal(x, self.clean) for x in model.generated))
         self.assertEqual({(r["prompt_index"], r["reference"]) for r in trace},
                          {(0, "tench"), (1, "gas pump")})
@@ -117,6 +124,44 @@ class CroPATests(unittest.TestCase):
         other, repeat = attacks.untargeted_cropa(model, self.proc, self.img, **params)
         self.assertEqual(trace, repeat)
         self.assertTrue(torch.equal(images[6], other[6]))
+
+    def test_system_pairs_share_question_offsets(self):
+        params = dict(steps=12, step_size=1/255, epsilon=4/255, seed=4, checkpoints=[12],
+                      prompts=self.questions, prompt_interval=1, prompt_step_size=0.01)
+        _, baseline = attacks.untargeted_cropa(Model(), self.proc, self.img, **params)
+        for targeted in [False, True]:
+            model = Model()
+            params["system_prompts"] = ["brief", "answer differently"]
+            if targeted:
+                _, trace = attacks.targeted_cropa(model, self.proc, self.img, target="tench", **params)
+            else:
+                _, trace = attacks.untargeted_cropa(model, self.proc, self.img, **params)
+            pairs = [(t["prompt_index"], t["system_prompt_index"]) for t in trace]
+            self.assertEqual(set(pairs), {(0, 0), (0, 1), (1, 0), (1, 1)})
+            self.assertEqual([i for i, j in pairs], [t["prompt_index"] for t in baseline])
+            self.assertEqual(len(model.generated), 0 if targeted else 4)
+            self.assertTrue(all(torch.equal(x, self.clean) for x in model.generated))
+            counts = [0, 0]
+            for (i, j), values, answer in zip(pairs, model.offsets, model.answers):
+                # The system shifts the question's position. Only its words get updated.
+                start = 10 + j
+                expected = torch.zeros_like(values)
+                expected[:, start:start+1+i] = counts[i] * (0.01 if targeted else -0.01)
+                torch.testing.assert_close(values, expected)
+                self.assertEqual(answer, [17] if targeted else [10 if i == j else 11])
+                counts[i] += 1
+
+    def test_system_options(self):
+        args = Model(), self.proc, self.img, 3, 1/255, 4/255
+        params = dict(prompts=self.questions, checkpoints=[3])
+        _, old = attacks.untargeted_cropa(*args, system_prompt="brief", **params)
+        _, new = attacks.untargeted_cropa(*args, system_prompts=["brief"], **params)
+        self.assertEqual(old, new)
+        for invalid in [[], "brief", [" "], [1]]:
+            with self.assertRaises(ValueError):
+                attacks.untargeted_cropa(*args, system_prompts=invalid, **params)
+        with self.assertRaises(ValueError):
+            attacks.untargeted_cropa(*args, system_prompt="a", system_prompts=["b"], **params)
 
     def test_hook_removed_on_error(self):
         model = Model()
@@ -134,6 +179,8 @@ class CroPATests(unittest.TestCase):
         with self.assertRaises(ValueError):
             make_plan("small_cropa", image_only=True)
         plan = make_plan("small_cropa", pilot=True)
+        with self.assertRaises(ValueError):
+            make_plan("small_cropa", system_prompt=plan["evaluation_prompt"])
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root/"test.png"
@@ -145,6 +192,12 @@ class CroPATests(unittest.TestCase):
             self.assertTrue(saved["records"][0]["trace"][0]["prompt_updated"])
             assert all(t["reference"] == "church" for t in saved["records"][1]["trace"])
             self.assertIn("gas pump", {t["reference"] for t in saved["records"][0]["trace"]})
-            self.assertNotIn(plan["evaluation_prompt"], (root/"shard0/attack_context_0.txt").read_text())
+            contexts = (root/"shard0/attack_context_0.txt").read_text()
+            self.assertNotIn(plan["evaluation_prompt"], contexts)
+            params = plan["cases"][0]["params"]
+            for system in params["system_prompts"]:
+                for prompt in params["prompts"]:
+                    self.assertIn(system + "|" + prompt, contexts)
+            self.assertEqual((root/"shard0/evaluation_context.txt").read_text(), "|" + plan["evaluation_prompt"])
             summary.summarize(root)
-            self.assertIn("5 questions", (root/"report.md").read_text())
+            self.assertIn("5 questions, 3 system prompts", (root/"report.md").read_text())

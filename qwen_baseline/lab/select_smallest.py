@@ -1,18 +1,22 @@
-"""Build manifests/smallest10.csv from the local Imagenette EDA inventory."""
+"""Select ten images by pixel count. Use --split val for the validation manifest."""
+import argparse
 import csv
 import json
 from pathlib import Path
 import random
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--split", choices=["train", "val"], default="train")
+split = parser.parse_args().split
 root = Path(__file__).resolve().parents[1]
 manifests = root / "manifests"
 with (root.parent / "imagenette_eda/outputs/image_inventory.csv").open() as f:
     sizes = {r["path"]: (int(r["width"]), int(r["height"]), r["sha256"])
-             for r in csv.DictReader(f) if r["split"] == "train"}
-with (manifests / "train.csv").open() as f:
+             for r in csv.DictReader(f) if r["split"] == split}
+with (manifests / f"{split}.csv").open() as f:
     rows = list(csv.DictReader(f))
-if len(rows) != 9469 or len(sizes) != len(rows):
-    raise ValueError("Expected the full Imagenette v2 training split")
+if len(rows) != {"train": 9469, "val": 3925}[split] or len(sizes) != len(rows):
+    raise ValueError(f"Expected the full Imagenette v2 {split} split")
 for r in rows:
     w, h, digest = sizes[r["path"]]
     if r["sha256"] != digest:
@@ -29,7 +33,8 @@ for _ in range(1000):
         break
 else:
     raise ValueError("Could not assign one distinct wrong target per photo")
-with (manifests / "smallest10.csv").open("w", newline="") as f:
+output = "smallest10.csv" if split == "train" else "smallest10_val.csv"
+with (manifests / output).open("w", newline="") as f:
     writer = csv.DictWriter(f, fieldnames=rows[0].keys())
     writer.writeheader()
     for r, target in zip(rows, targets):

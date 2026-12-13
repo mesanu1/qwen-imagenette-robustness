@@ -15,7 +15,8 @@ def context_name(case):
         return "vision encoder only"
     p = case["params"]
     if "prompts" in p:
-        return f"{len(p['prompts'])} questions"
+        count = len(p.get("system_prompts") or []) or int(bool(p.get("system_prompt")))
+        return f"{len(p['prompts'])} questions, {count} system prompts"
     return "with context" if p.get("prompt") or p.get("system_prompt") else "image only"
 
 
@@ -112,7 +113,7 @@ def summarize(folder):
         if "prompts" in p:
             settings += f", prompt step {p['prompt_step_size']:g} every {p['prompt_interval']} image updates"
             if not case["targeted"]:
-                settings += ", reference " + (p.get("label") or "each question's clean answer")
+                settings += ", reference " + (p.get("label") or "clean answer for each sampled context")
             settings += ", current image at each checkpoint"
         lines.append(f"- Case {i} uses {case['method']} ({mode}), {settings}.")
         if case.get("vision_only"):

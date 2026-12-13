@@ -54,6 +54,7 @@ def plan_for(args):
         if args.classification_prompt or args.prompt is not None:
             params["prompt"] = base["prompt"] if args.classification_prompt else args.prompt
         if args.system_prompt is not None:
+            params.pop("system_prompts", None)
             params["system_prompt"] = args.system_prompt
         if args.pilot and "steps" in params:
             params["steps"] = min(3, params["steps"])
@@ -65,10 +66,11 @@ def plan_for(args):
             for key in ["prompt_step_size", "prompt_interval", "seed"]:
                 params.setdefault(key, signature.parameters[key].default)
             prompts = params.get("prompts")
-            attacks._check_cropa(prompts, params["prompt_step_size"], params["prompt_interval"])
+            systems = attacks._check_cropa(prompts, params["prompt_step_size"], params["prompt_interval"],
+                                            params.get("system_prompts"), params.get("system_prompt"))
             if args.pilot:
                 params["prompt_interval"] = 1  # Exercise prompt updates even in three steps.
-            if any(base["prompt"].strip() in q for q in [*prompts, params.get("system_prompt") or ""]):
+            if any(base["prompt"].strip() in q for q in [*prompts, *(systems or [])]):
                 raise ValueError("Keep the classification question out of CroPA optimization")
         cw = "kappa" in signature.parameters
         l2 = method in (attacks.targeted_cw_l2, attacks.untargeted_cw_l2)
