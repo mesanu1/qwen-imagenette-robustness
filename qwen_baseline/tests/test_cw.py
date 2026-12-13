@@ -73,6 +73,35 @@ class CWTests(unittest.TestCase):
             self.assertEqual(self.proc.messages, [{"role": "user", "content": [{"type": "image"}]}])
         self.assertIsNone(self.model.weight.grad)
 
+    def test_raw_margin_keeps_updating(self):
+        for method, name in [(attacks.targeted_pgd_margin, "gas pump"),
+                             (attacks.untargeted_pgd_margin, "tench")]:
+            saved, trace = method(*self.args, 8, 0.04, 0.25, name, classes=self.classes,
+                                  checkpoints=[3, 8])
+            self.assertTrue(trace[3]["surrogate_success"])
+            self.assertEqual([t["step"] for t in trace], list(range(9)))
+            self.assertGreater(trace[8]["margin"], trace[3]["margin"])
+            self.assertAlmostEqual(saved[3][0, 0, 0].item(), 0.52, places=5)
+            self.assertAlmostEqual(saved[8][0, 0, 0].item(), 0.65, places=5)
+            self.assertTrue(all(t["loss"] == -t["margin"] for t in trace))
+            self.assertEqual(self.proc.messages, [{"role": "user", "content": [{"type": "image"}]}])
+
+        # The old kappa=0 recipe must still stop at its first positive margin.
+        _, trace = attacks.targeted_pgd_cw(*self.args, 8, 0.04, 0.25, "gas pump",
+                                           classes=self.classes, checkpoints=[8])
+        self.assertEqual(trace[-1]["step"], 3)
+
+    def test_raw_margin_keeps_best_after_crossing(self):
+        # A later positive margin can be smaller than an earlier one.
+        def objective(x):
+            margin = 1 - (x[0] - 0.6).abs()
+            return -margin, dict(surrogate_success=True)
+
+        saved, trace = attacks._optimize(torch.tensor([0.4]), objective, 0.5, 2, 0.15,
+                                         [1, 2], None, None, minimize=True, cw=True)
+        self.assertEqual(trace[2]["best_step"], 1)
+        torch.testing.assert_close(saved[1], saved[2])
+
     def test_l2_search(self):
         for method, name in [(attacks.untargeted_cw_l2, "tench"), (attacks.targeted_cw_l2, "gas pump")]:
             updates = []

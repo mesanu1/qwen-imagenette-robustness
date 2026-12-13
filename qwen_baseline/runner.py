@@ -23,7 +23,7 @@ def evaluate(model, processor, text, image, plan, label, target):
     raw = processor.decode(output[0, length:], skip_special_tokens=True)
     lookup = {c.lower(): c for c in plan["classes"]}
     result = dict(raw=raw, prediction=lookup.get(raw.strip().lower(), ""))
-    if plan["name"] == "apgd_convergence" and "image_grid_thw" in inputs:
+    if plan["name"] in ("apgd_convergence", "smallest_margin") and "image_grid_thw" in inputs:
         # Use the actual patch grid after Qwen's dynamic resize.
         _, h, w = inputs["image_grid_thw"][0].tolist()
         patch = processor.image_processor.patch_size
@@ -148,7 +148,7 @@ def run_shard(model, processor, plan, folder, data, shard):
         with Image.open(path) as handle:
             image = ImageOps.exif_transpose(handle).convert("RGB")
         result = run_image(model, processor, plan, text, image, row, folder, index, progress)
-        if plan["name"] == "apgd_convergence":
+        if plan["name"] in ("apgd_convergence", "smallest_margin"):
             result["input_size"] = image.size
             result["device"] = torch.cuda.get_device_name() if model.device.type == "cuda" else "CPU"
         result["job"] = os.getenv("SLURM_JOB_ID")

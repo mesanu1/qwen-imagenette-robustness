@@ -72,9 +72,10 @@ def plan_for(args):
                 raise ValueError("Keep the classification question out of CroPA optimization")
         cw = "kappa" in signature.parameters
         l2 = method in (attacks.targeted_cw_l2, attacks.untargeted_cw_l2)
-        if cw:
+        if "classes" in signature.parameters:
             # Freeze the same score vocabulary as the evaluation task, without the prompt.
             params["classes"] = base["classes"]
+        if cw:
             kappa = params.setdefault("kappa", 0.)
             if not math.isfinite(kappa) or kappa < 0:
                 raise ValueError("Use a nonnegative, finite kappa")

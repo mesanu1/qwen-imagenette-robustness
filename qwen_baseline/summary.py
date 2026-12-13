@@ -49,7 +49,7 @@ def summarize(folder):
                         raise ValueError(f"Missing checkpoint at {i}")
                 for step, scores in result["checkpoints"].items():
                     diagnostic = ["", "", ""]
-                    if number >= 0 and "kappa" in params:
+                    if number >= 0 and "classes" in params:
                         # C&W can stop before a requested checkpoint if its margin is already met.
                         trace = result["trace"]
                         state = trace[min(int(step), len(trace) - 1)]
@@ -107,6 +107,8 @@ def summarize(folder):
             settings = f"epsilon {p['epsilon']*255:g}/255{alpha}"
         if "kappa" in p:
             settings += f", kappa {p['kappa']:g}"
+        elif "classes" in p:
+            settings += ", unclipped margin, all steps, best margin so far"
         if "prompts" in p:
             settings += f", prompt step {p['prompt_step_size']:g} every {p['prompt_interval']} image updates"
             if not case["targeted"]:
@@ -116,8 +118,8 @@ def summarize(folder):
         if case.get("vision_only"):
             lines.append("  The loss is mean cosine distance from the clean image's final pre-merger patches. "
                          "Step 0 is a seeded random start. Success is measured by the held-out classifier.")
-    if any("kappa" in c["params"] for c in plan["cases"]):
-        lines += ["", "C&W uses the summed log-probabilities of class names. The margin diagnostics in "
+    if any("classes" in c["params"] for c in plan["cases"]):
+        lines += ["", "Margin scores use the summed log-probabilities of class names. The margin diagnostics in "
                   "answers.csv describe the selected float candidate, before rounding. Success in the table "
                   "uses the greedy classification answer. L2 is in unit RGB coordinates. "
                   "L2-only cases can exceed the pixel limit used for PGD."]

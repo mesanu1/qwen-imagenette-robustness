@@ -15,6 +15,22 @@ def targeted_pgd(model, processor, image, steps, step_size, epsilon, target,
                    epsilon, steps, step_size, checkpoints, seed, progress)
 
 
+def untargeted_pgd_margin(model, processor, image, steps, step_size, epsilon, label, prompt=None, *,
+                          classes=None, system_prompt=None, checkpoints=None, seed=None, progress=None):
+    """Run all PGD steps, maximizing the strongest rival's lead over the true class."""
+    objective = _cw_objective(model, processor, classes, label, False, None, prompt, system_prompt)
+    return _optimize(pixels(image, model.device), objective, epsilon, steps, step_size,
+                     checkpoints, seed, progress, minimize=True, cw=True)
+
+
+def targeted_pgd_margin(model, processor, image, steps, step_size, epsilon, target, prompt=None, *,
+                        classes=None, system_prompt=None, checkpoints=None, seed=None, progress=None):
+    """Run all PGD steps, maximizing the target's lead over its strongest rival."""
+    objective = _cw_objective(model, processor, classes, target, True, None, prompt, system_prompt)
+    return _optimize(pixels(image, model.device), objective, epsilon, steps, step_size,
+                     checkpoints, seed, progress, minimize=True, cw=True)
+
+
 def targeted_cropa(model, processor, image, steps, step_size, epsilon, target, *, prompts,
                    prompt_step_size=0.001, prompt_interval=5, seed=0, system_prompt=None,
                    checkpoints=None, progress=None):
@@ -265,18 +281,21 @@ def _cropa(model, processor, image, steps, step_size, epsilon, name, targeted, p
     return x if checkpoints is None else (snapshots, trace)
 
 
-def cw_loss(scores, index, targeted=False, kappa=0.):
-    """Minimize this loss. Use the true class index for untargeted or the target index for targeted."""
+def margin_loss(scores, index, targeted=False):
+    """Minimize the signed gap, even after the desired class ranking is reached."""
     import torch
 
     if scores.ndim != 1 or len(scores) < 2 or not 0 <= index < len(scores):
         raise ValueError("Provide a score vector and a valid class index")
-    if not math.isfinite(kappa) or kappa < 0:
-        raise ValueError("kappa must be finite and nonnegative")
     # Exclude the selected class even when all log-probabilities are negative.
     other = torch.cat([scores[:index], scores[index + 1:]]).max()
-    gap = other - scores[index] if targeted else scores[index] - other
-    return gap.clamp_min(-kappa)
+    return other - scores[index] if targeted else scores[index] - other
+
+
+def cw_loss(scores, index, targeted=False, kappa=0.):
+    if not math.isfinite(kappa) or kappa < 0:
+        raise ValueError("kappa must be finite and nonnegative")
+    return margin_loss(scores, index, targeted).clamp_min(-kappa)
 
 
 def _cw_objective(model, processor, classes, name, targeted, kappa, prompt, system_prompt):
@@ -290,7 +309,7 @@ def _cw_objective(model, processor, classes, name, targeted, kappa, prompt, syst
     if (isinstance(classes, str) or len(set(classes)) != len(classes) or len(classes) < 2
             or name not in classes or any(not c.strip() for c in classes)):
         raise ValueError("Provide distinct class names including the selected label or target")
-    if not math.isfinite(kappa) or kappa < 0:
+    if kappa is not None and (not math.isfinite(kappa) or kappa < 0):
         raise ValueError("kappa must be finite and nonnegative")
     model.eval().requires_grad_(False)
     text = context(processor, prompt, system_prompt)
@@ -318,7 +337,9 @@ def _cw_objective(model, processor, classes, name, targeted, kappa, prompt, syst
             j = rivals[pos]
         chosen = score(i)
         other = score(j) if torch.is_grad_enabled() else others[pos]
-        loss = cw_loss(torch.stack([chosen, other]), 0, targeted, kappa)
+        # With no threshold, a positive margin is only a diagnostic.
+        scores = torch.stack([chosen, other])
+        loss = margin_loss(scores, 0, targeted) if kappa is None else cw_loss(scores, 0, targeted, kappa)
         difference = (chosen - other).item()
         if not math.isfinite(difference):
             raise RuntimeError("Non-finite C&W margin")
@@ -328,7 +349,7 @@ def _cw_objective(model, processor, classes, name, targeted, kappa, prompt, syst
         if difference == 0:
             winner = None
         return loss, dict(surrogate_prediction=winner, rival=classes[j], margin=margin,
-                          surrogate_success=margin > 0 and margin >= kappa)
+                          surrogate_success=margin > 0 and (kappa is None or margin >= kappa))
 
     return objective
 
@@ -336,7 +357,7 @@ def _cw_objective(model, processor, classes, name, targeted, kappa, prompt, syst
 def _pgd_cw(original, objective, steps, step_size, epsilon, checkpoints, seed, progress, adaptive=False):
     # Both C&W variants minimize the loss. The sign is already handled by cw_loss.
     return _optimize(original, objective, epsilon, steps, step_size, checkpoints, seed, progress,
-                     minimize=True, adaptive=adaptive, cw=True)
+                     minimize=True, adaptive=adaptive, cw=True, stop_on_success=True)
 
 
 def _cw_l2(original, objective, steps, lr, initial_c, rounds, checkpoints, progress):
@@ -444,7 +465,7 @@ def _attack(model, processor, image, name, targeted, prompt, system_prompt,
 
 
 def _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, progress, *,
-              minimize=False, adaptive=False, fgsm=False, cw=False):
+              minimize=False, adaptive=False, fgsm=False, cw=False, stop_on_success=False):
     """Use the same pixel updates and budget for language and vision losses."""
     import torch
 
@@ -500,7 +521,8 @@ def _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, p
         if progress is not None and (step % 10 == 0 or step == steps):
             progress(step)
         score = direction * value
-        if score > best_score or info.get("surrogate_success"):
+        stop = stop_on_success and info.get("surrogate_success")
+        if score > best_score or stop:
             best_score, best_step, best = score, step, x.detach()
         if checkpoints is not None:
             trace.append(dict(step=step, loss=value, best_step=best_step, best_loss=direction * best_score, **info))
@@ -509,7 +531,7 @@ def _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, p
                 trace[-1]["step_size"] = step_size if step else 0.0
             if step in checkpoints:
                 snapshots[step] = best
-        if info.get("surrogate_success"):
+        if stop:
             # The clipped margin is flat here. Keep this candidate for later checkpoints.
             if checkpoints is not None:
                 for t in checkpoints:
