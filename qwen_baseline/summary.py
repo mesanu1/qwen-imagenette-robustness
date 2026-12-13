@@ -11,6 +11,10 @@ def percent(hits, total):
 
 
 def context_name(case):
+    if case["method"] == "random_noise":
+        return "random noise"
+    if case.get("study_id") == "A0":
+        return "exact evaluation prompt"
     if case.get("vision_only"):
         return "vision encoder only"
     p = case["params"]
@@ -22,6 +26,15 @@ def context_name(case):
 
 def summarize(folder):
     plan = json.loads((folder / "plan.json").read_text())
+    timings = []
+    study = plan["name"] == "final"
+
+    def study_column(number):
+        if not study:
+            return []
+        return ["clean" if number == -1 else plan["cases"][number]["study_id"]]
+
+    extra = ["study_id"] if study else []
     counts = defaultdict(lambda: dict(n=0, correct=0, eligible=0, wrong=0, invalid=0, hits=0, assigned=0))
     for shard in range(plan["shards"]):
         if not (folder / f"shard{shard}/complete.txt").exists():
@@ -31,18 +44,24 @@ def summarize(folder):
         writer = csv.writer(f)
         writer.writerow(["index", "path", "label", "target", "case", "method", "step", "view",
                          "clean", "prediction", "raw", "source_nll", "target_nll", "linf_255",
-                         "l2", "initial_top_class", "selected_margin", "margin_met"])
+                         "l2", "initial_top_class", "selected_margin", "margin_met", *extra])
         for i, row in enumerate(plan["images"]):
             part = folder / f"shard{i % plan['shards']}"
             record = json.loads((part / f"{i}.json").read_text())
             if (record["index"], record["path"], record["label"]) != (i, row["path"], row["label"]):
                 raise ValueError(f"Record mismatch at {i}")
             cases = record["records"]
+            if study:
+                timings.append([i, row["path"], record["device"], *record["input_size"],
+                                record["seconds"], *[case["seconds"] for case in cases],
+                                sum(case["scoring_seconds"] for case in cases)])
             if not plan["stop_on_change"] and len(cases) != len(plan["cases"]):
                 raise ValueError(f"Missing settings at {i}")
             clean = dict(case=-1, target="", checkpoints={"0": record["clean"]})
-            for result in [clean] + cases:
+            for position, result in enumerate([clean] + cases, -1):
                 number, target = result["case"], result["target"]
+                if study and (number != position or (number >= 0 and target != row["target"])):
+                    raise ValueError(f"Unexpected case or target at image {i}")
                 method = "clean" if number == -1 else plan["cases"][number]["method"]
                 if number >= 0:
                     params = plan["cases"][number]["params"]
@@ -54,7 +73,7 @@ def summarize(folder):
                         # C&W can stop before a requested checkpoint if its margin is already met.
                         trace = result["trace"]
                         state = trace[min(int(step), len(trace) - 1)]
-                        chosen = trace[state["best_step"]]
+                        chosen = trace[state["best_step"]] if params.get("use_best", True) else state
                         diagnostic = [trace[0]["surrogate_prediction"], chosen["margin"],
                                       chosen["surrogate_success"]]
                     for view in ["uint8", "float"]:
@@ -65,7 +84,7 @@ def summarize(folder):
                         writer.writerow([i, row["path"], row["label"], target, number, method, step, view,
                                          before, pred, answer["raw"], answer["source_nll"],
                                          answer.get("target_nll", ""), change, scores.get(view + "_l2", ""),
-                                         *diagnostic])
+                                         *diagnostic, *study_column(number)])
                         c = counts[number, method, int(step), view]
                         c["n"] += 1
                         c["correct"] += pred == row["label"]
@@ -86,14 +105,14 @@ def summarize(folder):
     with (folder / "metrics.csv").open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["case", "method", "step", "view", "n", "correct", "eligible", "wrong", "invalid",
-                         "hits", "assigned", "accuracy", "wrong_rate", "invalid_rate", "target_rate"])
+                         "hits", "assigned", "accuracy", "wrong_rate", "invalid_rate", "target_rate", *extra])
         for key, c in counts.items():
             rates = [percent(c["correct"], c["n"]), percent(c["wrong"], c["eligible"]),
                      percent(c["invalid"], c["eligible"]), percent(c["hits"], c["assigned"])]
-            writer.writerow([*key, *c.values(), *rates])
             number, method, step, view = key
+            writer.writerow([*key, *c.values(), *rates, *study_column(number)])
             context = "evaluation" if number < 0 else context_name(plan["cases"][number])
-            fields = [number, method, context, step, view, f"{c['correct']}/{c['n']}",
+            fields = [study_column(number)[0] if study else number, method, context, step, view, f"{c['correct']}/{c['n']}",
                       rates[0], c["eligible"], *rates[1:]]
             lines.append("| " + " | ".join(map(str, fields)) + " |")
     lines += ["", "## Settings", ""]
@@ -109,11 +128,16 @@ def summarize(folder):
         if "kappa" in p:
             settings += f", kappa {p['kappa']:g}"
         elif "classes" in p:
-            settings += ", unclipped margin, all steps, best margin so far"
+            settings += ", unclipped margin, all steps"
+            if p.get("use_best", True):
+                settings += ", best margin so far"
+        if not p.get("use_best", True):
+            settings += ", current image at each checkpoint"
         if "prompts" in p:
             settings += f", prompt step {p['prompt_step_size']:g} every {p['prompt_interval']} image updates"
             if not case["targeted"]:
-                settings += ", reference " + (p.get("label") or "clean answer for each sampled context")
+                reference = "true class" if case.get("use_true_label") else p.get("label")
+                settings += ", reference " + (reference or "clean answer for each sampled context")
             settings += ", current image at each checkpoint"
         lines.append(f"- Case {i} uses {case['method']} ({mode}), {settings}.")
         if case.get("vision_only"):
@@ -127,6 +151,9 @@ def summarize(folder):
     if plan["name"] == "apgd_convergence":
         from convergence import report
         lines += report(folder, plan)
+    if study:
+        from final_report import report
+        lines = lines[:2] + report(folder, plan, counts, timings) + ["", "## All checkpoints", ""] + lines[2:]
     (folder / "report.md").write_text("\n".join(lines) + "\n")
     print(folder / "report.md")
     return counts

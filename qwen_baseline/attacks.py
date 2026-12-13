@@ -3,32 +3,45 @@ import math
 import random
 
 
+def random_noise(model, processor, image, epsilon, *, seed):
+    """Sample one integer change per channel, using a private random generator."""
+    import torch
+
+    if not 0 <= epsilon <= 1:
+        raise ValueError("Use epsilon in [0, 1]")
+    x = pixels(image, model.device)
+    limit = math.floor(255 * epsilon + 1e-6)
+    rng = torch.Generator(device=x.device).manual_seed(seed)
+    noise = torch.randint(-limit, limit + 1, x.shape, device=x.device, generator=rng)
+    return ((x * 255).round() + noise).clamp(0, 255) / 255
+
+
 def untargeted_pgd(model, processor, image, steps, step_size, epsilon, label,
-                   prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None):
+                   prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
     return _attack(model, processor, image, label, False, prompt, system_prompt,
-                   epsilon, steps, step_size, checkpoints, seed, progress)
+                   epsilon, steps, step_size, checkpoints, seed, progress, use_best=use_best)
 
 
 def targeted_pgd(model, processor, image, steps, step_size, epsilon, target,
-                 prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None):
+                 prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
     return _attack(model, processor, image, target, True, prompt, system_prompt,
-                   epsilon, steps, step_size, checkpoints, seed, progress)
+                   epsilon, steps, step_size, checkpoints, seed, progress, use_best=use_best)
 
 
 def untargeted_pgd_margin(model, processor, image, steps, step_size, epsilon, label, prompt=None, *,
-                          classes=None, system_prompt=None, checkpoints=None, seed=None, progress=None):
+                          classes=None, system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
     """Run all PGD steps, maximizing the strongest rival's lead over the true class."""
     objective = _cw_objective(model, processor, classes, label, False, None, prompt, system_prompt)
     return _optimize(pixels(image, model.device), objective, epsilon, steps, step_size,
-                     checkpoints, seed, progress, minimize=True, cw=True)
+                     checkpoints, seed, progress, minimize=True, cw=True, use_best=use_best)
 
 
 def targeted_pgd_margin(model, processor, image, steps, step_size, epsilon, target, prompt=None, *,
-                        classes=None, system_prompt=None, checkpoints=None, seed=None, progress=None):
+                        classes=None, system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
     """Run all PGD steps, maximizing the target's lead over its strongest rival."""
     objective = _cw_objective(model, processor, classes, target, True, None, prompt, system_prompt)
     return _optimize(pixels(image, model.device), objective, epsilon, steps, step_size,
-                     checkpoints, seed, progress, minimize=True, cw=True)
+                     checkpoints, seed, progress, minimize=True, cw=True, use_best=use_best)
 
 
 def targeted_cropa(model, processor, image, steps, step_size, epsilon, target, *, prompts,
@@ -48,19 +61,19 @@ def untargeted_cropa(model, processor, image, steps, step_size, epsilon, label=N
 
 
 def untargeted_apgd(model, processor, image, steps, epsilon, label, prompt=None, *,
-                    system_prompt=None, checkpoints=None, seed=None, progress=None):
+                    system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
     """Single-run L-infinity Auto-PGD maximizing the true class's summed NLL."""
     return _attack(model, processor, image, label, False, prompt, system_prompt,
                    epsilon, steps, checkpoints=checkpoints, seed=seed, progress=progress,
-                   adaptive=True)
+                   adaptive=True, use_best=use_best)
 
 
 def targeted_apgd(model, processor, image, steps, epsilon, target, prompt=None, *,
-                  system_prompt=None, checkpoints=None, seed=None, progress=None):
+                  system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
     """Single-run L-infinity Auto-PGD minimizing the chosen class's summed NLL."""
     return _attack(model, processor, image, target, True, prompt, system_prompt,
                    epsilon, steps, checkpoints=checkpoints, seed=seed, progress=progress,
-                   adaptive=True)
+                   adaptive=True, use_best=use_best)
 
 
 def untargeted_fgsm(model, processor, image, epsilon, label, prompt=None, *, system_prompt=None):
@@ -464,7 +477,7 @@ def _checkpoints(checkpoints, steps):
 
 def _attack(model, processor, image, name, targeted, prompt, system_prompt,
             epsilon, steps=None, step_size=None, checkpoints=None, seed=None, progress=None,
-            adaptive=False):
+            adaptive=False, use_best=True):
     if not 0 <= epsilon <= 1 or not name.strip():
         raise ValueError("Provide a class name and an epsilon in [0, 1]")
     model.eval().requires_grad_(False)
@@ -481,11 +494,11 @@ def _attack(model, processor, image, name, targeted, prompt, system_prompt,
 
     fgsm = not adaptive and steps is None and step_size is None
     return _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, progress,
-                     minimize=targeted, adaptive=adaptive, fgsm=fgsm)
+                     minimize=targeted, adaptive=adaptive, fgsm=fgsm, use_best=use_best)
 
 
 def _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, progress, *,
-              minimize=False, adaptive=False, fgsm=False, cw=False, stop_on_success=False):
+              minimize=False, adaptive=False, fgsm=False, cw=False, stop_on_success=False, use_best=True):
     """Use the same pixel updates and budget for language and vision losses."""
     import torch
 
@@ -550,7 +563,8 @@ def _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, p
                 # Step size used to reach this point. Step zero is the starting image.
                 trace[-1]["step_size"] = step_size if step else 0.0
             if step in checkpoints:
-                snapshots[step] = best
+                # Snapshot the actual iterate for matched runs. APGD still tracks its best for resets.
+                snapshots[step] = best if use_best else x.detach()
         if stop:
             # The clipped margin is flat here. Keep this candidate for later checkpoints.
             if checkpoints is not None:
@@ -598,5 +612,6 @@ def _optimize(original, loss_fn, epsilon, steps, step_size, checkpoints, seed, p
             delta = (x - original).clamp(-epsilon, epsilon)
             x = (original + delta).clamp(0, 1)
 
-    # Both PGD variants choose by optimization loss, including the starting point.
-    return best if checkpoints is None else (snapshots, trace)
+    if checkpoints is None:
+        return best if use_best else x.detach()
+    return snapshots, trace

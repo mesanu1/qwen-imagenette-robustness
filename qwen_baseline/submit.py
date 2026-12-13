@@ -34,18 +34,31 @@ def plan_for(args):
     cfg = runpy.run_path(str(recipe))
     base = json.loads((MANIFESTS / "qwen.json").read_text())
     size = args.model or cfg["model"]
-    rows = images(cfg["dataset"], base["classes"])
+    study = args.name == "final"
+    calibrate = getattr(args, "calibrate", False)
+    if calibrate and (not study or args.pilot):
+        raise ValueError("Use --calibrate only with final and without --pilot")
+    if study and (size != "4B" or args.image_only or args.classification_prompt
+                  or args.prompt is not None or args.system_prompt is not None):
+        raise ValueError("The final study fixes the 4B model and all prompt conditions")
+    dataset = cfg["dataset"]
+    if study and (args.pilot or calibrate):
+        dataset = "small_check"  # Keep timing and pipeline checks on training data.
+    if study and dataset == cfg["dataset"]:
+        rows = cfg["select_images"](images, base["classes"])
+    else:
+        rows = images(dataset, base["classes"])
     shards = args.shards or cfg["shards"]
     if size == "32B" and args.shards is None and cfg["dataset"] == "dev":
         shards = max(8, shards)
-    if args.pilot:
+    if args.pilot or calibrate:
         rows, shards = rows[:1], 1
     if not 1 <= shards <= len(rows):
         raise ValueError("Use between one shard and the number of examples")
     cases = []
 
     # The same short recipe drives both preview and submission. No model loads here.
-    def run(method, **params):
+    def run(method, study_id=None, **params):
         if method is None:
             return  # A clean prediction is always saved for every image.
         if args.image_only:
@@ -93,7 +106,10 @@ def plan_for(args):
                 raise ValueError("Use positive finite initial_c and lr")
         targeted = "target" in signature.parameters
         vision_only = method is attacks.untargeted_veattack
-        if vision_only:
+        noise = method is attacks.random_noise
+        if noise:
+            label = {}
+        elif vision_only:
             if "prompt" in params or "system_prompt" in params:
                 raise ValueError("VEAttack uses the vision encoder alone. Remove any prompt overrides.")
             if not isinstance(params.setdefault("seed", 0), int):
@@ -104,7 +120,7 @@ def plan_for(args):
                    params.get("target", r["target"]) == r["label"] for r in rows):
                 raise ValueError("Choose a different, valid target for each image")
             label = {"target": params.get("target", rows[0]["target"])}
-        elif "prompts" in params:
+        elif "prompts" in params and not study:
             label = {}  # Untargeted CroPA gets its references from clean answers.
         else:
             label = {"label": rows[0]["label"]}
@@ -126,20 +142,29 @@ def plan_for(args):
         if not l2 and not 0 <= params["epsilon"] <= 1:
             raise ValueError("Use epsilon in [0, 1]")
         case = dict(method=method.__name__, targeted=targeted, params=params)
+        if study:
+            if (params.get("prompt") == base["prompt"]) != (study_id == "A0"):
+                raise ValueError("Only A0 should optimize on the evaluation prompt")
+            case["study_id"] = study_id
+            if not targeted and "prompts" in params:
+                case["use_true_label"] = True
         if vision_only:
             case["vision_only"] = True
         cases.append(case)
 
-    cfg["experiment"](run)
+    if study:
+        cfg["experiment"](run, base["prompt"])
+    else:
+        cfg["experiment"](run)
     if args.pilot and args.name == "apgd_convergence":
         cases = cases[:2]  # The pilot clips all longer budgets to three steps.
     if args.pilot and cfg.get("stop_on_change"):
         cases = cases[:1]
     return dict(name=args.name, **base["models"][size], classes=base["classes"],
                 evaluation_prompt=base["prompt"], generation=base["generation"],
-                dataset=cfg["dataset"], images=rows, shards=shards, cases=cases,
+                dataset=dataset, images=rows, shards=shards, cases=cases,
                 pilot=args.pilot, stop_on_change=cfg.get("stop_on_change", False),
-                time_limit="00:30:00" if args.pilot else cfg.get("time_limit", "08:00:00"))
+                time_limit="00:30:00" if args.pilot or calibrate else cfg.get("time_limit", "08:00:00"))
 
 
 def submit(folder, plan, after=None):
@@ -150,6 +175,9 @@ def submit(folder, plan, after=None):
     command = ["sbatch", "--parsable", f"--job-name={plan['name']}", f"--mem={mem}",
                f"--time={limit}", f"--array=0-{shards-1}%4",
                str(folder / "code/cluster.sbatch"), str(folder)]
+    if plan["name"] == "final":
+        # Command-line options override the lab script's mixed H200/B200 default.
+        command[1:1] = ["--partition=gpu_h200", "--gres=gpu:h200:1"]
     if after:
         command[1:1] = [f"--dependency=afterok:{after}", "--kill-on-invalid-dep=yes"]
     job = subprocess.check_output(command, cwd=ROOT, text=True).strip().split(";")[0]
@@ -172,6 +200,7 @@ def main():
     parser.add_argument("--shards", type=int)
     parser.add_argument("--after", type=int, help="Wait for this Slurm setup job to succeed")
     parser.add_argument("--pilot", action="store_true", help="One example, at most three updates per case")
+    parser.add_argument("--calibrate", action="store_true", help="Final study only, full schedule on one training image")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--image-only", action="store_true", help="Remove all optimization text")
     group.add_argument("--prompt", help="Override the user text during optimization")
@@ -185,11 +214,21 @@ def main():
         parser.error("Use a positive number of shards")
     plan = plan_for(args)
     print(plan["name"], plan["model"], plan["dataset"], len(plan["images"]), "examples,",
-          plan["shards"], "shards,", len(plan["cases"]), "attack settings")
+          plan["shards"], "shards,", len(plan["cases"]), "settings plus clean")
+    if args.name == "final":
+        print("H200 only. A0 uses the exact instruction, A1 uses no text, A3/A4 use ten questions.")
+        print("All other attacks use Q1. No system prompt. The noise control runs once per image.")
+        print("Image updates:", len(plan["images"]) * sum(c["params"].get("steps", 1)
+              for c in plan["cases"] if c["study_id"] != "noise"))
     if plan["name"] == "apgd_convergence":
         print("Independent budgets:", [case["params"]["steps"] for case in plan["cases"]])
-    for case in plan["cases"][:6]:
+    preview = plan["cases"] if args.name == "final" else plan["cases"][:6]
+    for case in preview:
         p = case["params"]
+        if "study_id" in case:
+            print(case["study_id"], case["method"], p.get("steps", 1), "steps",
+                  "checkpoints", p.get("checkpoints", [1]))
+            continue
         mode = "with context" if p.get("prompts") or p.get("prompt") or p.get("system_prompt") else "image only"
         print(case["method"], "vision encoder only" if case.get("vision_only") else mode, p)
     if not args.submit:
@@ -209,7 +248,7 @@ def main():
             parser.error("The selected model is missing from the private lab cache")
     elif not (ROOT / "env.tar.gz").is_file() or not (ROOT.parent / "imagenette_eda/data/imagenette2.tgz").is_file():
         parser.error("The Bouchet environment or Imagenette archive is missing")
-    suffix = "-pilot" if args.pilot else ""
+    suffix = "-pilot" if args.pilot else "-calibration" if args.calibrate else ""
     folder = ROOT / "results" / f"{args.name}{suffix}-{datetime.now():%Y%m%d-%H%M%S-%f}"
     (folder / "code").mkdir(parents=True)
     (ROOT / "logs").mkdir(exist_ok=True)
@@ -218,6 +257,8 @@ def main():
         shutil.copy2(source / name, folder / "code")
     if args.name == "apgd_convergence":
         shutil.copy2(ROOT / "convergence.py", folder / "code")
+    if args.name == "final":
+        shutil.copy2(ROOT / "final_report.py", folder / "code")
     shutil.copy2(ROOT / "experiments" / f"{args.name}.py", folder / "code/recipe.py")
     (folder / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     if (ROOT.parent / ".git").is_dir():

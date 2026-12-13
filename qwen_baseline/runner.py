@@ -15,7 +15,7 @@ import attacks
 
 @torch.no_grad()
 def evaluate(model, processor, text, image, plan, label, target):
-    # The classification prompt is used only here. Generate before scoring class names.
+    # All conditions use the same evaluation prompt. A0 also uses it for optimization.
     inputs = processor(text=[text], images=[image], do_rescale=isinstance(image, Image.Image),
                        input_data_format="channels_first", return_tensors="pt").to(model.device)
     length = inputs["input_ids"].shape[1]
@@ -23,7 +23,7 @@ def evaluate(model, processor, text, image, plan, label, target):
     raw = processor.decode(output[0, length:], skip_special_tokens=True)
     lookup = {c.lower(): c for c in plan["classes"]}
     result = dict(raw=raw, prediction=lookup.get(raw.strip().lower(), ""))
-    if plan["name"] in ("apgd_convergence", "smallest_margin") and "image_grid_thw" in inputs:
+    if plan["name"] in ("apgd_convergence", "smallest_margin", "final") and "image_grid_thw" in inputs:
         # Use the actual patch grid after Qwen's dynamic resize.
         _, h, w = inputs["image_grid_thw"][0].tolist()
         patch = processor.image_processor.patch_size
@@ -62,6 +62,7 @@ def score(model, processor, plan, text, row, target, original, x, epsilon, save)
 
 
 def run_image(model, processor, plan, text, image, row, folder, index, progress=None):
+    image_start = time.monotonic()
     original = attacks.pixels(image, model.device)
     example = row["example"] == "1" or plan["pilot"]
     clean = score(model, processor, plan, text, row, row["target"], original, original,
@@ -72,7 +73,8 @@ def run_image(model, processor, plan, text, image, row, folder, index, progress=
         target = params.get("target", row["target"])
         if case["targeted"]:
             params["target"] = target
-        elif not case.get("vision_only") and "prompts" not in params:
+        elif case.get("use_true_label") or ("prompts" not in params and not case.get("vision_only")
+                                           and case["method"] != "random_noise"):
             params["label"] = row["label"]
         if params.get("seed") is not None:
             # Reproduce each image's random start or CroPA question order.
@@ -83,6 +85,8 @@ def run_image(model, processor, plan, text, image, row, folder, index, progress=
         if progress and "steps" in params:
             params["progress"] = lambda step: progress("optimizing", number, step)
         output = method(model, processor, image, **params)
+        if plan["name"] == "final" and model.device.type == "cuda":
+            torch.cuda.synchronize()
         if "checkpoints" in params:
             images, trace = output
         else:
@@ -92,17 +96,20 @@ def run_image(model, processor, plan, text, image, row, folder, index, progress=
         # All candidates for this trajectory have been chosen before classification.
         if progress:
             progress("scoring", number, params.get("steps", 1) * params.get("binary_search_steps", 1))
+        score_start = time.monotonic()
         scores = {}
         for step, candidate in images.items():
             save = folder / f"{index}-case{number}-step{step}.png" if example else None
             scores[step] = score(model, processor, plan, text, row, target, original,
                                  candidate, params.get("epsilon"), save)
         records.append(dict(case=number, target=target, seconds=seconds, trace=trace,
+                            scoring_seconds=time.monotonic() - score_start,
                             checkpoints=scores, seed=params.get("seed")))
         if plan["stop_on_change"] and scores[max(scores)]["uint8"]["prediction"] != clean["uint8"]["prediction"]:
             break
         del candidate, images, output
-    return dict(index=index, path=row["path"], label=row["label"], clean=clean, records=records)
+    return dict(index=index, path=row["path"], label=row["label"], clean=clean, records=records,
+                seconds=time.monotonic() - image_start)
 
 
 def run_shard(model, processor, plan, folder, data, shard):
@@ -110,14 +117,20 @@ def run_shard(model, processor, plan, folder, data, shard):
         raise ValueError("Bad shard number")
     folder = folder / f"shard{shard}"
     folder.mkdir(exist_ok=True)
+    device = torch.cuda.get_device_name() if model.device.type == "cuda" else "CPU"
+    if plan["name"] == "final" and model.device.type == "cuda" and "H200" not in device:
+        raise ValueError(f"Expected H200 for the final study, got {device}")
     text = attacks.context(processor, plan["evaluation_prompt"])
     (folder / "evaluation_context.txt").write_text(text)
     for i, case in enumerate(plan["cases"]):
         params = case["params"]
         # An empty context file records that even the chat template was unused.
-        prompts = [] if case.get("vision_only") else params.get("prompts", [params.get("prompt")])
+        no_text = case.get("vision_only") or case["method"] == "random_noise"
+        prompts = [] if no_text else params.get("prompts", [params.get("prompt")])
         systems = params.get("system_prompts") or [params.get("system_prompt")]
         context = "\n\n".join(attacks.context(processor, q, s) for q in prompts for s in systems)
+        if plan["name"] == "final" and (context == text) != (case["study_id"] == "A0"):
+            raise ValueError("Unexpected evaluation context in " + case["study_id"])
         (folder / f"attack_context_{i}.txt").write_text(context)
     indices = range(shard, len(plan["images"]), plan["shards"])
     last_update = -float("inf")
@@ -149,9 +162,9 @@ def run_shard(model, processor, plan, folder, data, shard):
         with Image.open(path) as handle:
             image = ImageOps.exif_transpose(handle).convert("RGB")
         result = run_image(model, processor, plan, text, image, row, folder, index, progress)
-        if plan["name"] in ("apgd_convergence", "smallest_margin"):
+        if plan["name"] in ("apgd_convergence", "smallest_margin", "final"):
             result["input_size"] = image.size
-            result["device"] = torch.cuda.get_device_name() if model.device.type == "cuda" else "CPU"
+            result["device"] = device
         result["job"] = os.getenv("SLURM_JOB_ID")
         tmp = dest.with_suffix(".tmp")
         tmp.write_text(json.dumps(result, allow_nan=False))

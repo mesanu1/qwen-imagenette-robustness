@@ -12,6 +12,7 @@
 !/qwen_baseline/runner.py
 !/qwen_baseline/progress.py
 !/qwen_baseline/summary.py
+!/qwen_baseline/final_report.py
 !/qwen_baseline/convergence.py
 !/qwen_baseline/submit.py
 !/qwen_baseline/cluster.sbatch

@@ -32,7 +32,8 @@ def queue():
 def details(folder, active):
     plan = json.loads((folder / "plan.json").read_text())
     cases = plan["cases"]
-    steps = [case["params"].get("steps", 1) * case["params"].get("binary_search_steps", 1)
+    steps = [0 if case["method"] == "random_noise" else
+             case["params"].get("steps", 1) * case["params"].get("binary_search_steps", 1)
              for case in cases]
     total = len(plan["images"])
     shards = plan["shards"]
@@ -55,7 +56,8 @@ def details(folder, active):
         if (part / f"{index}.json").is_file():
             saved += 1
             continue
-        partial += sum(steps[:number]) + step
+        if steps:
+            partial += sum(steps[:number]) + min(step, steps[number])
         if not active:
             continue
         label = plan["images"][index]["label"]
@@ -68,6 +70,8 @@ def details(folder, active):
             case = cases[number]
             params = case["params"]
             mode = "with text" if params.get("prompts") or params.get("prompt") or params.get("system_prompt") else "image only"
+            if "study_id" in case:
+                mode = case["study_id"]
             line += f"  {number+1}/{len(cases)} {case['method']}  {mode}"
             if case["targeted"]:
                 line += "  target " + params.get("target", plan["images"][index]["target"])
@@ -79,7 +83,7 @@ def details(folder, active):
         current.append(f"{line}  ({age}s ago)")
 
     lines = [f"{plan['name']}  |  job {read_id(folder/'array.txt')}"]
-    if cases and not plan["stop_on_change"]:
+    if sum(steps) and not plan["stop_on_change"]:
         units = sum(steps)
         lines.append("  Updates  " + bar(saved * units + partial, total * units))
     lines.append("  Saved    " + bar(saved, total) + " images")
