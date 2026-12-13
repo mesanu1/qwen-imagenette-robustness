@@ -72,10 +72,10 @@ def run_image(model, processor, plan, text, image, row, folder, index, progress=
         target = params.get("target", row["target"])
         if case["targeted"]:
             params["target"] = target
-        elif not case.get("vision_only"):
+        elif not case.get("vision_only") and "prompts" not in params:
             params["label"] = row["label"]
         if params.get("seed") is not None:
-            # Match the earlier random starts without reusing the same noise for every image.
+            # Reproduce each image's random start or CroPA question order.
             params["seed"] += int(hashlib.sha256(row["path"].encode()).hexdigest()[:8], 16)
         torch.manual_seed(20261115)
         start = time.monotonic()
@@ -115,8 +115,8 @@ def run_shard(model, processor, plan, folder, data, shard):
     for i, case in enumerate(plan["cases"]):
         params = case["params"]
         # An empty context file records that even the chat template was unused.
-        context = "" if case.get("vision_only") else attacks.context(
-            processor, params.get("prompt"), params.get("system_prompt"))
+        prompts = [] if case.get("vision_only") else params.get("prompts", [params.get("prompt")])
+        context = "\n\n".join(attacks.context(processor, q, params.get("system_prompt")) for q in prompts)
         (folder / f"attack_context_{i}.txt").write_text(context)
     indices = range(shard, len(plan["images"]), plan["shards"])
     last_update = -float("inf")

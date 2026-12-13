@@ -1,5 +1,6 @@
 """Imagenette attacks. Inputs are PIL images. Distances use RGB values in [0, 1]."""
 import math
+import random
 
 
 def untargeted_pgd(model, processor, image, steps, step_size, epsilon, label,
@@ -12,6 +13,22 @@ def targeted_pgd(model, processor, image, steps, step_size, epsilon, target,
                  prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None):
     return _attack(model, processor, image, target, True, prompt, system_prompt,
                    epsilon, steps, step_size, checkpoints, seed, progress)
+
+
+def targeted_cropa(model, processor, image, steps, step_size, epsilon, target, *, prompts,
+                   prompt_step_size=0.001, prompt_interval=5, seed=0, system_prompt=None,
+                   checkpoints=None, progress=None):
+    """Make the target answer more likely across the supplied questions."""
+    return _cropa(model, processor, image, steps, step_size, epsilon, target, True, prompts,
+                  prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress)
+
+
+def untargeted_cropa(model, processor, image, steps, step_size, epsilon, label=None, *, prompts,
+                     prompt_step_size=0.001, prompt_interval=5, seed=0, system_prompt=None,
+                     checkpoints=None, progress=None):
+    """Suppress each question's clean answer, or a fixed true class if supplied."""
+    return _cropa(model, processor, image, steps, step_size, epsilon, label, False, prompts,
+                  prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress)
 
 
 def untargeted_apgd(model, processor, image, steps, epsilon, label, prompt=None, *,
@@ -147,13 +164,105 @@ def pixels(image, device):
 def answer_loss(model, inputs, answer):
     import torch
 
-    # Teacher forcing. Mask the context so only the class name contributes to the loss.
+    # Teacher forcing. Mask the context so only the answer contributes to the loss.
     length = inputs["input_ids"].shape[1]
     ids = torch.cat([inputs["input_ids"], answer], dim=1)
     labels = ids.clone()
     labels[:, :length] = -100
     batch = dict(inputs, input_ids=ids, attention_mask=torch.ones_like(ids))
     return model(**batch, labels=labels, use_cache=False).loss * answer.numel()
+
+
+def _check_cropa(prompts, prompt_step_size, prompt_interval):
+    if not isinstance(prompts, (list, tuple)) or not prompts or any(
+            not isinstance(q, str) or not q.strip() for q in prompts):
+        raise ValueError("Provide a list of nonempty questions")
+    if not isinstance(prompt_interval, int) or prompt_interval < 1 or not 0 <= prompt_step_size < math.inf:
+        raise ValueError("Use a positive prompt interval and a nonnegative prompt step size")
+
+
+def _cropa(model, processor, image, steps, step_size, epsilon, name, targeted, prompts,
+           prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress):
+    """Luo et al., Algorithm 1. One image, one temporary embedding offset per question."""
+    import torch
+
+    _check_cropa(prompts, prompt_step_size, prompt_interval)
+    if not isinstance(steps, int) or steps < 1 or not 0 <= epsilon <= 1 or not 0 < step_size <= 1:
+        raise ValueError("Invalid CroPA steps, budget or step size")
+    if (targeted or name is not None) and not (name and name.strip()):
+        raise ValueError("Provide a nonempty class name")
+    _checkpoints(checkpoints, steps)
+
+    model.eval().requires_grad_(False)
+    original = pixels(image, model.device)
+    embedding = model.get_input_embeddings()
+    rng = random.Random(seed)
+
+    def inputs(x, text):
+        return processor(text=[text], images=[x], do_rescale=False,
+                         input_data_format="channels_first", return_tensors="pt").to(x.device)
+
+    questions = []
+    for prompt in prompts:
+        text = context(processor, prompt, system_prompt)
+        clean = inputs(original, text)
+        ids = clean["input_ids"][0].tolist()
+        # Qwen places just the user question between these two markers.
+        start = ids.index(model.config.vision_end_token_id) + 1
+        end = ids.index(processor.tokenizer.convert_tokens_to_ids("<|im_end|>"), start)
+        offset = torch.zeros(end - start, embedding.embedding_dim, device=model.device)
+
+        if name is None:
+            # Keep the exact clean answer tokens, excluding the end-of-turn marker.
+            output = model.generate(**clean, max_new_tokens=32, do_sample=False, num_beams=1)
+            tokens = output[0, len(ids):].tolist()
+            special = processor.tokenizer.all_special_ids
+            tokens = [t for t in tokens if t not in special]
+            answer = torch.tensor([tokens], device=model.device)
+            reference = processor.decode(tokens, skip_special_tokens=True)
+        else:
+            reference = name
+            answer = processor.tokenizer(name, add_special_tokens=False, return_tensors="pt").input_ids
+        if start == end or not answer.numel():
+            raise ValueError("Empty CroPA question or reference answer")
+        questions.append((text, slice(start, end), offset, answer.to(model.device), reference))
+
+    # Targeted minimizes answer loss. Untargeted maximizes it. The prompt always opposes the image.
+    direction = -1 if targeted else 1
+    low, high = (original - epsilon).clamp_min(0), (original + epsilon).clamp_max(1)
+    x = original
+    snapshots, trace = {}, []
+    for step in range(1, steps + 1):
+        i = rng.randrange(len(questions))
+        text, span, offset, answer, reference = questions[i]
+        update_prompt = step % prompt_interval == 0 and prompt_step_size > 0
+        x = x.detach().requires_grad_(True)
+        offset.requires_grad_(update_prompt)
+
+        # Change only this forward pass. Qwen still sees the original IDs for image positions.
+        def add_offset(module, args, output):
+            output[:, span] += offset.to(output.dtype)
+
+        with embedding.register_forward_hook(add_offset):
+            loss = answer_loss(model, inputs(x, text), answer)
+        grads = torch.autograd.grad(loss, (x, offset) if update_prompt else (x,))
+        if not torch.isfinite(loss) or any(not torch.isfinite(g).all() for g in grads):
+            raise RuntimeError(f"Non-finite CroPA loss or gradient at step {step}")
+
+        with torch.no_grad():
+            x = (x + direction * step_size * grads[0].sign()).clamp(low, high)
+            if update_prompt:
+                offset -= direction * prompt_step_size * grads[1].sign()
+
+        # Losses across different questions aren't comparable. Save the current iterate.
+        if checkpoints is not None:
+            trace.append(dict(step=step, prompt_index=i, reference=reference,
+                              loss_before_update=loss.item(), prompt_updated=update_prompt))
+            if step in checkpoints:
+                snapshots[step] = x
+        if progress and (step % 10 == 0 or step == steps):
+            progress(step)
+    return x if checkpoints is None else (snapshots, trace)
 
 
 def cw_loss(scores, index, targeted=False, kappa=0.):

@@ -67,7 +67,7 @@ def details(folder, active):
         else:
             case = cases[number]
             params = case["params"]
-            mode = "with text" if params.get("prompt") or params.get("system_prompt") else "image only"
+            mode = "with text" if params.get("prompts") or params.get("prompt") or params.get("system_prompt") else "image only"
             line += f"  {number+1}/{len(cases)} {case['method']}  {mode}"
             if case["targeted"]:
                 line += "  target " + params.get("target", plan["images"][index]["target"])

@@ -14,6 +14,8 @@ def context_name(case):
     if case.get("vision_only"):
         return "vision encoder only"
     p = case["params"]
+    if "prompts" in p:
+        return f"{len(p['prompts'])} questions"
     return "with context" if p.get("prompt") or p.get("system_prompt") else "image only"
 
 
@@ -105,6 +107,11 @@ def summarize(folder):
             settings = f"epsilon {p['epsilon']*255:g}/255{alpha}"
         if "kappa" in p:
             settings += f", kappa {p['kappa']:g}"
+        if "prompts" in p:
+            settings += f", prompt step {p['prompt_step_size']:g} every {p['prompt_interval']} image updates"
+            if not case["targeted"]:
+                settings += ", reference " + (p.get("label") or "each question's clean answer")
+            settings += ", current image at each checkpoint"
         lines.append(f"- Case {i} uses {case['method']} ({mode}), {settings}.")
         if case.get("vision_only"):
             lines.append("  The loss is mean cosine distance from the clean image's final pre-merger patches. "

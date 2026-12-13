@@ -59,6 +59,17 @@ def plan_for(args):
             params["steps"] = min(3, params["steps"])
             params["checkpoints"] = [params["steps"]]
         signature = inspect.signature(method)
+        if "prompts" in signature.parameters:
+            if args.image_only or "prompt" in params:
+                raise ValueError("CroPA uses the question list in the experiment file")
+            for key in ["prompt_step_size", "prompt_interval", "seed"]:
+                params.setdefault(key, signature.parameters[key].default)
+            prompts = params.get("prompts")
+            attacks._check_cropa(prompts, params["prompt_step_size"], params["prompt_interval"])
+            if args.pilot:
+                params["prompt_interval"] = 1  # Exercise prompt updates even in three steps.
+            if any(base["prompt"].strip() in q for q in [*prompts, params.get("system_prompt") or ""]):
+                raise ValueError("Keep the classification question out of CroPA optimization")
         cw = "kappa" in signature.parameters
         l2 = method in (attacks.targeted_cw_l2, attacks.untargeted_cw_l2)
         if cw:
@@ -90,6 +101,8 @@ def plan_for(args):
                    params.get("target", r["target"]) == r["label"] for r in rows):
                 raise ValueError("Choose a different, valid target for each image")
             label = {"target": params.get("target", rows[0]["target"])}
+        elif "prompts" in params:
+            label = {}  # Untargeted CroPA gets its references from clean answers.
         else:
             label = {"label": rows[0]["label"]}
         signature.bind(None, None, None, **{**params, **label})
@@ -174,7 +187,7 @@ def main():
         print("Independent budgets:", [case["params"]["steps"] for case in plan["cases"]])
     for case in plan["cases"][:6]:
         p = case["params"]
-        mode = "with context" if p.get("prompt") or p.get("system_prompt") else "image only"
+        mode = "with context" if p.get("prompts") or p.get("prompt") or p.get("system_prompt") else "image only"
         print(case["method"], "vision encoder only" if case.get("vision_only") else mode, p)
     if not args.submit:
         print("Preview only. Add --submit on Bouchet to queue this experiment.")
