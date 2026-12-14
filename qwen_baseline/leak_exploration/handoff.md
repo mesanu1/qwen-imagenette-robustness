@@ -16,10 +16,12 @@ containing only `leak_exploration/` + the repo's `attacks.py` + `manifests/`:
   the frozen strings are anchored to, plus `leak_plan.json` (pilot secrets).
   The tests check against these vendored copies and, when the cluster's live
   `../results/` folders are present, cross-check the vendored bytes against them.
-- `pilots/` — read-only archive of every December pilot script (run_leak*.py,
-  sbatch launchers, plans, analyzers) and the root HANDOFF.md. To RESUME one
-  (e.g. the cancelled G2 eps-ladder array), copy the scripts back to the repo
-  root first: their internal paths assume the root layout.
+- `pilots/` — read-only archive of every December pilot script (`leak.py`, the
+  original attack function, all `run_leak*.py`, sbatch launchers, plans,
+  analyzers) and the root HANDOFF.md. To RESUME one (e.g. the cancelled G2
+  eps-ladder array), copy the scripts back to the repo root first: their
+  internal paths assume the root layout. New leak runs do NOT use `leak.py` —
+  they call `attacks.targeted_pgd` directly (see README).
 - Still outside the folder, but part of the collaborators' repo: `attacks.py`,
   `manifests/qwen.json`, `manifests/dev.csv`.
 - Still outside and cluster-only (not repo content): `env.tar.gz`, `../hf_cache`,
