@@ -3,8 +3,23 @@ import math
 import random
 
 
+# Shared arguments for the attacks below
+# Pass Qwen as model, its input formatter as processor, and a PIL image as image.
+# Use label for the correct class and target for the desired answer.
+# The optional classes list defaults to the ten Imagenette names.
+# Omit prompt and system_prompt for image-only input in single-prompt attacks.
+# Set steps for the number of updates and step_size for the size of each update.
+# Use epsilon to cap the total change to each red, green, or blue value on a 0–1 scale.
+# Set seed to repeat random choices. For PGD and Auto-PGD it enables a random start.
+# Set use_best to keep the best image so far (True) or the current image (False).
+# Pass a function as progress to receive the step number.
+# By default we return an RGB tensor. With checkpoints (a list of step numbers),
+# we return a dictionary of images at those steps and a log of the scores.
+
+
 def random_noise(model, processor, image, epsilon, *, seed):
-    """Sample one integer change per channel, using a private random generator."""
+    """Add random noise as a baseline for comparison with the attacks."""
+    # epsilon sets the noise limit. The same seed gives the same noise pattern.
     import torch
 
     if not 0 <= epsilon <= 1:
@@ -18,19 +33,24 @@ def random_noise(model, processor, image, epsilon, *, seed):
 
 def untargeted_pgd(model, processor, image, steps, step_size, epsilon, label,
                    prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
+    """Use small, repeated changes to make the correct label less likely."""
+    # After each move of size step_size, clip the result to stay within epsilon of the original.
     return _attack(model, processor, image, label, False, prompt, system_prompt,
                    epsilon, steps, step_size, checkpoints, seed, progress, use_best=use_best)
 
 
 def targeted_pgd(model, processor, image, steps, step_size, epsilon, target,
                  prompt=None, *, system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
+    """Use small, repeated changes to make the chosen target more likely."""
+    # After each move of size step_size, clip the result to stay within epsilon of the original.
     return _attack(model, processor, image, target, True, prompt, system_prompt,
                    epsilon, steps, step_size, checkpoints, seed, progress, use_best=use_best)
 
 
 def untargeted_pgd_margin(model, processor, image, steps, step_size, epsilon, label, prompt=None, *,
                           classes=None, system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
-    """Run all PGD steps, maximizing the strongest rival's lead over the true class."""
+    """Use PGD to push the strongest competing class ahead of the correct label."""
+    # Compare label with the best other answer in classes, even after that answer takes the lead.
     objective = _cw_objective(model, processor, classes, label, False, None, prompt, system_prompt)
     return _optimize(pixels(image, model.device), objective, epsilon, steps, step_size,
                      checkpoints, seed, progress, minimize=True, cw=True, use_best=use_best)
@@ -38,7 +58,8 @@ def untargeted_pgd_margin(model, processor, image, steps, step_size, epsilon, la
 
 def targeted_pgd_margin(model, processor, image, steps, step_size, epsilon, target, prompt=None, *,
                         classes=None, system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
-    """Run all PGD steps, maximizing the target's lead over its strongest rival."""
+    """Use PGD to push the target ahead of its strongest competitor."""
+    # Compare target with the best other answer in classes, even after target takes the lead.
     objective = _cw_objective(model, processor, classes, target, True, None, prompt, system_prompt)
     return _optimize(pixels(image, model.device), objective, epsilon, steps, step_size,
                      checkpoints, seed, progress, minimize=True, cw=True, use_best=use_best)
@@ -47,7 +68,10 @@ def targeted_pgd_margin(model, processor, image, steps, step_size, epsilon, targ
 def targeted_cropa(model, processor, image, steps, step_size, epsilon, target, *, prompts,
                    system_prompts=None, prompt_step_size=0.001, prompt_interval=5, seed=0,
                    system_prompt=None, checkpoints=None, progress=None):
-    """Make the target more likely across sampled questions and system instructions."""
+    """Make one target more likely across questions sampled from prompts."""
+    # Optionally sample from system_prompts too. Every prompt_interval steps, adjust
+    # the sampled question's embeddings by prompt_step_size to resist the image change.
+    # Set prompt_step_size to zero for multi-prompt PGD with fixed questions.
     return _cropa(model, processor, image, steps, step_size, epsilon, target, True, prompts,
                   system_prompts, prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress)
 
@@ -55,14 +79,18 @@ def targeted_cropa(model, processor, image, steps, step_size, epsilon, target, *
 def untargeted_cropa(model, processor, image, steps, step_size, epsilon, label=None, *, prompts,
                      system_prompts=None, prompt_step_size=0.001, prompt_interval=5, seed=0,
                      system_prompt=None, checkpoints=None, progress=None):
-    """Suppress each prompt pair's clean answer, or a fixed true class if supplied."""
+    """Make the given label less likely. If omitted, use each prompt pair's original answer."""
+    # Sample from prompts and optionally system_prompts. Every prompt_interval steps,
+    # adjust the sampled question's embeddings by prompt_step_size to resist the image change.
+    # Set prompt_step_size to zero for multi-prompt PGD with fixed questions.
     return _cropa(model, processor, image, steps, step_size, epsilon, label, False, prompts,
                   system_prompts, prompt_step_size, prompt_interval, seed, system_prompt, checkpoints, progress)
 
 
 def untargeted_apgd(model, processor, image, steps, epsilon, label, prompt=None, *,
                     system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
-    """Single-run L-infinity Auto-PGD maximizing the true class's summed NLL."""
+    """Use Auto-PGD to make the correct label less likely."""
+    # The step size starts at twice epsilon and shrinks when progress stalls.
     return _attack(model, processor, image, label, False, prompt, system_prompt,
                    epsilon, steps, checkpoints=checkpoints, seed=seed, progress=progress,
                    adaptive=True, use_best=use_best)
@@ -70,24 +98,32 @@ def untargeted_apgd(model, processor, image, steps, epsilon, label, prompt=None,
 
 def targeted_apgd(model, processor, image, steps, epsilon, target, prompt=None, *,
                   system_prompt=None, checkpoints=None, seed=None, progress=None, use_best=True):
-    """Single-run L-infinity Auto-PGD minimizing the chosen class's summed NLL."""
+    """Use Auto-PGD to make the chosen target more likely."""
+    # The step size starts at twice epsilon and shrinks when progress stalls.
     return _attack(model, processor, image, target, True, prompt, system_prompt,
                    epsilon, steps, checkpoints=checkpoints, seed=seed, progress=progress,
                    adaptive=True, use_best=use_best)
 
 
 def untargeted_fgsm(model, processor, image, epsilon, label, prompt=None, *, system_prompt=None):
+    """Take one step to make the correct label less likely."""
+    # The gradient sets each color channel's direction. epsilon sets the step size.
     return _attack(model, processor, image, label, False, prompt, system_prompt, epsilon)
 
 
 def targeted_fgsm(model, processor, image, epsilon, target, prompt=None, *, system_prompt=None):
+    """Take one step to make the chosen target more likely."""
+    # The gradient sets each color channel's direction. epsilon sets the step size.
     return _attack(model, processor, image, target, True, prompt, system_prompt, epsilon)
 
 
 def untargeted_cw_l2(model, processor, image, steps, label, prompt=None, *, classes=None,
                      system_prompt=None, kappa=0., lr=0.01, initial_c=0.001,
                      binary_search_steps=5, checkpoints=None, progress=None):
-    """Option A. Find a low-L2 image where another class beats the true class."""
+    """Look for a small overall pixel change that lets another class beat label."""
+    # Require a lead of kappa. Start the weight on this goal at initial_c.
+    # Set binary_search_steps for the number of rounds, steps for updates per round,
+    # and lr for the learning rate.
     objective = _cw_objective(model, processor, classes, label, False, kappa, prompt, system_prompt)
     return _cw_l2(pixels(image, model.device), objective, steps, lr, initial_c,
                   binary_search_steps, checkpoints, progress)
@@ -96,7 +132,10 @@ def untargeted_cw_l2(model, processor, image, steps, label, prompt=None, *, clas
 def targeted_cw_l2(model, processor, image, steps, target, prompt=None, *, classes=None,
                    system_prompt=None, kappa=0., lr=0.01, initial_c=0.001,
                    binary_search_steps=5, checkpoints=None, progress=None):
-    """Option A. Find a low-L2 image where the target beats every other class."""
+    """Look for a small overall pixel change that puts target ahead of every other class."""
+    # Require a lead of kappa. Start the weight on this goal at initial_c.
+    # Set binary_search_steps for the number of rounds, steps for updates per round,
+    # and lr for the learning rate.
     objective = _cw_objective(model, processor, classes, target, True, kappa, prompt, system_prompt)
     return _cw_l2(pixels(image, model.device), objective, steps, lr, initial_c,
                   binary_search_steps, checkpoints, progress)
@@ -104,7 +143,8 @@ def targeted_cw_l2(model, processor, image, steps, target, prompt=None, *, class
 
 def untargeted_pgd_cw(model, processor, image, steps, step_size, epsilon, label, prompt=None, *,
                       classes=None, system_prompt=None, kappa=0., checkpoints=None, seed=None, progress=None):
-    """Option B. L-infinity PGD with the untargeted C&W margin."""
+    """Use fixed PGD steps until a competitor beats the correct label or steps run out."""
+    # Stop early when another answer in classes beats label by at least kappa.
     objective = _cw_objective(model, processor, classes, label, False, kappa, prompt, system_prompt)
     return _pgd_cw(pixels(image, model.device), objective, steps, step_size, epsilon,
                    checkpoints, seed, progress)
@@ -112,7 +152,8 @@ def untargeted_pgd_cw(model, processor, image, steps, step_size, epsilon, label,
 
 def targeted_pgd_cw(model, processor, image, steps, step_size, epsilon, target, prompt=None, *,
                     classes=None, system_prompt=None, kappa=0., checkpoints=None, seed=None, progress=None):
-    """Option B. L-infinity PGD with the targeted C&W margin."""
+    """Use fixed PGD steps until the target wins or steps run out."""
+    # Stop early when target beats every other answer in classes by at least kappa.
     objective = _cw_objective(model, processor, classes, target, True, kappa, prompt, system_prompt)
     return _pgd_cw(pixels(image, model.device), objective, steps, step_size, epsilon,
                    checkpoints, seed, progress)
@@ -120,7 +161,8 @@ def targeted_pgd_cw(model, processor, image, steps, step_size, epsilon, target, 
 
 def untargeted_apgd_cw(model, processor, image, steps, epsilon, label, prompt=None, *,
                        classes=None, system_prompt=None, kappa=0., checkpoints=None, seed=None, progress=None):
-    """Use the same untargeted margin with Auto-PGD's adaptive steps."""
+    """Let Auto-PGD adjust the step size until a competitor beats the correct label."""
+    # Stop early when another answer in classes beats label by at least kappa.
     objective = _cw_objective(model, processor, classes, label, False, kappa, prompt, system_prompt)
     return _pgd_cw(pixels(image, model.device), objective, steps, None, epsilon,
                    checkpoints, seed, progress, adaptive=True)
@@ -128,7 +170,8 @@ def untargeted_apgd_cw(model, processor, image, steps, epsilon, label, prompt=No
 
 def targeted_apgd_cw(model, processor, image, steps, epsilon, target, prompt=None, *,
                      classes=None, system_prompt=None, kappa=0., checkpoints=None, seed=None, progress=None):
-    """Use the same targeted margin with Auto-PGD's adaptive steps."""
+    """Let Auto-PGD adjust the step size until the target beats its closest competitor."""
+    # Stop early when target beats every other answer in classes by at least kappa.
     objective = _cw_objective(model, processor, classes, target, True, kappa, prompt, system_prompt)
     return _pgd_cw(pixels(image, model.device), objective, steps, None, epsilon,
                    checkpoints, seed, progress, adaptive=True)
@@ -150,7 +193,9 @@ def _patch_tokens(visual, processor, x):
 
 def untargeted_veattack(model, processor, image, steps, step_size, epsilon, *,
                         checkpoints=None, seed=0, progress=None):
-    """VEAttack (Mei et al., eq. 7). Maximize mean patch cosine distance with PGD."""
+    """Change how Qwen represents image patches without using a prompt or class label."""
+    # seed sets the random starting image within epsilon. Each step moves the patch
+    # features away from their original direction (VEAttack, Mei et al., Eq. 7).
     import torch
     import torch.nn.functional as F
 

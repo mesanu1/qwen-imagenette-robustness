@@ -1,6 +1,7 @@
 # Keep all files private by default. Opt in only source, tests and configuration.
 *
 !/.gitignore
+!/README.md
 !/qwen_baseline/leak_exploration/
 !/sync-code.sh
 !/imagenette_eda/
