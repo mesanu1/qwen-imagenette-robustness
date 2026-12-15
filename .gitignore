@@ -3,6 +3,7 @@
 !/.gitignore
 !/README.md
 !/qwen_baseline/leak_exploration/
+!/qwen_baseline/leak_exploration/**
 !/sync-code.sh
 !/imagenette_eda/
 !/imagenette_eda/*.py
@@ -35,6 +36,12 @@
 !/qwen_baseline/tests/
 !/qwen_baseline/tests/*.py
 !/qwen_baseline/tests/image_only.txt
+# Run artifacts stay out of Git, except the two small text reports for the
+# classification study quoted in the final report.
+!/qwen_baseline/results/
+!/qwen_baseline/results/final-20261213-173958-055043/
+!/qwen_baseline/results/final-20261213-173958-055043/report.md
+!/qwen_baseline/results/final-20261213-173958-055043/paired.csv
 # These five original implementations are imported by the regression tests.
 !/qwen_baseline/legacy/
 !/qwen_baseline/legacy/fgsm.py
