@@ -16,6 +16,9 @@ from pathlib import Path
 
 here = Path(__file__).resolve().parent
 root = here.parent
+# The lab copy has its own environment, GPU queues, and Slurm account, like the
+# root submit.py; the course layout keeps the original launcher.
+LAB = root == Path("/nfs/roberts/project/pi_ag245/mae73/CPSC4710/qwen_baseline")
 sys.path.insert(0, str(root))
 sys.path.insert(0, str(here))
 import guards as guard_module
@@ -61,8 +64,9 @@ folder = root / "results" / f"leak-text5x10-{args.size}-{datetime.now():%Y%m%d-%
 for name in [*identity["sources"], "submit_text.py"]:
     shutil.copy2(here / name, folder / "code")
 (root / "logs").mkdir(exist_ok=True)
+sbatch_script = "run_text_lab.sbatch" if LAB else "run_text.sbatch"
 job = subprocess.check_output(["sbatch", "--parsable", f"--array=0-{args.shards-1}%4",
-                               str(here / "run_text.sbatch"), str(folder)],
+                               str(here / sbatch_script), str(folder)],
                               cwd=root, text=True).strip().split(";")[0]
 (folder / "array.txt").write_text(job + "\n")
 print(f"Array {job} submitted. Results in {folder}", flush=True)
