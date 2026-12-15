@@ -1,0 +1,10 @@
+{
+  "seed": 20261213,
+  "source": "manifests/dev.csv",
+  "source_sha256": "306aa3dbc713d9c82c083ff540caf6534bed364b9dc53b3c1970c85eca2f5495",
+  "leak_plan_sha256": "d9419ee5f0001da6bb28740555748ac6370241e2b521ac75bb9b769db96bbaaa",
+  "words_sha256": "b60361ea94396a0110639bec13581c7c6e397bb5b67b2ff489ac216393a015cf",
+  "images": 200,
+  "pilot_secrets_kept": 10,
+  "generated": 190
+}
